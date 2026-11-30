@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -54,6 +55,13 @@ struct ComponentCacheHooks {
   // native resources on acquisition. Unsupported/unsized providers retain
   // their existing exclusive pool by leaving this zero.
   std::size_t transfer_leases{0};
+  // Optional, both or neither: whether a component's payloads are only ever
+  // copied by the device, so that their backing may be memory the host cannot
+  // address, and the device memory a cache may take now, with the margins
+  // other users need already subtracted. Set them only for a model that has
+  // room beside its weights and sessions.
+  std::function<bool(cache::ComponentId)> device_component;
+  std::function<std::uint64_t()> device_available;
 };
 
 // HIP component-cache backing for any adapter: pinned committed pages, a

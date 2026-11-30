@@ -125,6 +125,10 @@ struct BackingPoolConfig {
   // a shed can satisfy a borrower without freeing a page of this pool;
   // lending stops evicting once the state pool gained what was asked.
   std::function<std::size_t()> state_pool_free_pages;
+  // Segments are device allocations (hipMalloc) that the host cannot read or
+  // write, instead of registered host pages. For devices whose memory is not
+  // host memory. Needs on-demand segments; excludes `lendable`.
+  bool device_memory{};
 };
 
 class CommittedBackingPool {
@@ -150,6 +154,11 @@ public:
   // it ready. Reserve bytes are independent of the physical segment size;
   // zero does nothing and oversized reserves are bounded by capacity.
   void GrowAhead(std::size_t reserve_bytes);
+  // Commits segments on the calling thread until the pool is at capacity or
+  // admission refuses one.
+  void CommitAll();
+  // True when `address` lies in a committed segment.
+  [[nodiscard]] bool Contains(const void* address) const noexcept;
   void WaitForGrowth();
   // Returns once no thread grows ahead: the reserve asked for is free, or
   // growth stopped short of it. Unlike WaitForGrowth it takes no lock, so

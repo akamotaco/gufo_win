@@ -4,7 +4,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -440,6 +442,22 @@ struct ComponentTextCache::Impl {
 #endif
   }
 
+  // Device memory to add to the RAM cache for models that can keep payloads
+  // there (ComponentCacheResources::commit_device_backing). Off by default.
+  static std::size_t RequestedDeviceCacheBytes() {
+    const char* const value = std::getenv("GUFO_CACHE_VRAM_BYTES");
+    if (value == nullptr)
+      return 0;
+    const char* const end = value + std::strlen(value);
+    std::size_t bytes = 0;
+    const auto [stop, error] = std::from_chars(value, end, bytes);
+    // Bounded, so that adding it to a limit cannot overflow.
+    if (error != std::errc{} || stop != end || bytes > (std::size_t{1} << 40))
+      throw std::invalid_argument(
+          "GUFO_CACHE_VRAM_BYTES must be a byte count of at most 1 TiB");
+    return bytes;
+  }
+
   Impl(std::shared_ptr<TextModelRunner> runner, std::size_t count,
        std::size_t ram, std::size_t slot_ceiling,
        const std::optional<TextRunnerDiskCacheOptions>& options,
@@ -453,9 +471,13 @@ struct ComponentTextCache::Impl {
         // Persistence pins remain bounded by the disk-capture backing pool.
         ledger([&]() -> cache::ResourceLimits {
           const auto staging = options ? cache::kDefaultDiskStagingBytes : 0;
-          if (ram_on)
-            return {slot_ceiling + staging, slot_ceiling, staging,
-                    slot_ceiling};
+          if (ram_on) {
+            // Limits may only fall later, so leave room for device backing.
+            const auto ram_limit =
+                SaturatingAdd(slot_ceiling, RequestedDeviceCacheBytes());
+            return {SaturatingAdd(ram_limit, staging), ram_limit, staging,
+                    ram_limit};
+          }
           const auto unlimited = std::numeric_limits<std::size_t>::max();
           return {unlimited, unlimited, staging, kDiskOnlyBackingBytes};
         }()),
@@ -522,7 +544,7 @@ struct ComponentTextCache::Impl {
                 ->state_account();
       }
     std::size_t automatic_bytes{}, max_bytes{}, slot_pinned_bytes{};
-    std::size_t owned_manifest_bytes{};
+    std::size_t owned_manifest_bytes{}, device_bytes{};
     // RAM cache limit for a runner that pins its slots; computed before the
     // branch below so a short host refuses the load before anything commits.
     std::size_t pinned{}, limit{}, borrowable{}, own_grant{};
@@ -637,7 +659,13 @@ struct ComponentTextCache::Impl {
       }
     } else if (resources->commit_backing) {
       const auto staging = ledger.Limits().staging_bytes;
-      ledger.ConstrainLimits({limit + staging, limit, staging, limit});
+      const auto device_request =
+          resources->commit_device_backing ? RequestedDeviceCacheBytes() : 0;
+      const auto constrain = [&](std::size_t device) {
+        const auto total = limit + device;
+        ledger.ConstrainLimits({total + staging, total, staging, total});
+      };
+      constrain(device_request);
       ram = std::min(ram, limit > pinned ? limit - pinned : 0);
       // Cache pages up to the grant it would have had without borrowing are
       // its own; only those beyond it stand for promised session state. The
@@ -646,13 +674,23 @@ struct ComponentTextCache::Impl {
       mem::StateLedger::Process().AddLenderGrant(lender_grant);
       resources->commit_backing(ram);
       slot_pinned_bytes = pinned;
+      if (device_request) {
+        device_bytes = resources->commit_device_backing(device_request);
+        constrain(device_bytes);
+        Logger::Info("cache",
+                     "schema=component-cache-v1 event=device_backing "
+                     "requested_bytes=" +
+                         std::to_string(device_request) +
+                         " ledger_bytes=" + std::to_string(device_bytes) +
+                         (device_bytes ? "" : " fallback=host_pages"));
+      }
     } else {
       // Slots allocated under the host ceiling; return to the budget. This
       // ignores pinned_bytes: a runner that pins must commit backing.
       const auto staging = ledger.Limits().staging_bytes;
       ledger.ConstrainLimits({ram + staging, ram, staging, ram});
     }
-    budget = ram_enabled ? ram : 0;
+    budget = ram_enabled ? SaturatingAdd(ram, device_bytes) : 0;
     FitExpertCache(experts, ram);
     if (options) {
       catalog = std::make_unique<cache::DiskCatalog>(ledger, *disk, index,

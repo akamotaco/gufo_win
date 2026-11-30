@@ -575,6 +575,41 @@ cache::Completion ContinuationAdapter::Transfer(
   return cache::Completion(std::move(signal));
 }
 
+bool ContinuationAdapter::DeviceCopied(cache::ComponentId id) const {
+  switch (Component(id).part) {
+    case ContinuationPart::kKey:
+    case ContinuationPart::kValue:
+      // FP32 planes take the pitched copy, which is unqualified between two
+      // device buffers.
+      return policy_.UsesFp16AttentionKv();
+    case ContinuationPart::kLogits:
+    case ContinuationPart::kConvolution:
+    case ContinuationPart::kRecurrent:
+    case ContinuationPart::kDraftKey:
+    case ContinuationPart::kDraftValue:
+      return true;
+    default:
+      return false;
+  }
+}
+
+namespace {
+// Zeroes part of a capture buffer that may be device memory (DeviceCopied).
+void ZeroCapture(std::span<std::byte> bytes, hip::TransferStream& transfer) {
+  if (bytes.empty())
+    return;
+  hipPointerAttribute_t attributes{};
+  if (hipPointerGetAttributes(&attributes, bytes.data()) != hipSuccess) {
+    // Ordinary host memory is unknown to HIP; clear the sticky error.
+    (void)hipGetLastError();
+  } else if (attributes.type == hipMemoryTypeDevice) {
+    Check(hipMemsetAsync(bytes.data(), 0, bytes.size(), transfer.Native()));
+    return;
+  }
+  std::ranges::fill(bytes, std::byte{});
+}
+}  // namespace
+
 cache::Completion ContinuationAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream& stream) {
@@ -696,7 +731,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       // canonical zeros, including when a piece straddles that boundary.
       const auto copied =
           offset < valid ? std::min(bytes.size(), valid - offset) : 0;
-      std::fill(bytes.begin() + copied, bytes.end(), std::byte{});
+      ZeroCapture(bytes.subspan(copied), transfer);
       if (copied)
         Check(hip::CopySnapshotToHost(bytes.data(),
                                       static_cast<std::byte*>(source) + offset,
@@ -707,7 +742,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     if (bytes.empty())
       return;
     if (!source)
-      std::ranges::fill(bytes, std::byte{});
+      ZeroCapture(bytes, transfer);
     else if (is_host)
       std::memcpy(bytes.data(), static_cast<std::byte*>(source) + offset,
                   bytes.size());

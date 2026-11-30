@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <mutex>
@@ -24,6 +25,7 @@ namespace {
 struct CommittedPages {
   void* data{};
   int pin{-1};
+  bool device{};
   explicit operator bool() const { return data != nullptr; }
 };
 
@@ -48,11 +50,29 @@ CommittedPages CommitPages(std::size_t bytes) {
   }
   return {data, pin};
 }
+// Device memory, zeroed like host pages. The caller has checked that it fits.
+CommittedPages CommitDevicePages(std::size_t bytes) {
+  void* data = nullptr;
+  if (hipMalloc(&data, bytes) != hipSuccess || data == nullptr) {
+    (void)hipGetLastError();
+    return {};
+  }
+  if (hipMemset(data, 0, bytes) != hipSuccess) {
+    (void)hipGetLastError();
+    (void)hipFree(data);
+    return {};
+  }
+  return {data, -1, true};
+}
 bool HeapFree(std::size_t& free_bytes) {
   std::size_t total_bytes = 0;
   return mem::MemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
 }
 void ReleasePages(CommittedPages pages, std::size_t bytes) {
+  if (pages.device) {
+    (void)hipFree(pages.data);
+    return;
+  }
   (void)hipHostUnregister(pages.data);
   platform::UnpinHostPages(pages.pin);
   platform::ReleaseCommittedPages(pages.data, bytes);
@@ -64,6 +84,7 @@ struct BackingState {
   std::unique_ptr<cache::ResourceCharge[]> blocks;
   std::unique_ptr<CommittedPages[]> segments;
   std::size_t capacity{}, segment_blocks{}, block_bytes{};
+  bool device_memory{};
   std::atomic<std::size_t> committed{}, next{};
   std::atomic<std::size_t> pinned_bytes{};
   // Keep private states apart from longer-lived KV rows. Rows and tails grow
@@ -169,7 +190,8 @@ struct BackingState {
     if (keep_segment && !HeapFree(heap_before))
       return false;
     auto& data = segments[first / segment_blocks];
-    data = CommitPages(count * block_bytes);
+    data = device_memory ? CommitDevicePages(count * block_bytes)
+                         : CommitPages(count * block_bytes);
     if (!data)
       return false;
     if (keep_segment &&
@@ -225,7 +247,8 @@ struct BackingState {
       std::size_t heap_before = 0, heap_after = 0;
       if (keep_segment && !HeapFree(heap_before))
         return false;
-      auto data = CommitPages(bytes);
+      auto data =
+          device_memory ? CommitDevicePages(bytes) : CommitPages(bytes);
       if (!data)
         return false;
       if (keep_segment && !(HeapFree(heap_after) &&
@@ -478,7 +501,8 @@ CommittedBackingPool::CommittedBackingPool(cache::ResourceLedger& ledger,
   if (!config.block_bytes || config.block_bytes % page ||
       config.metadata_headroom_bytes > config.ram_bytes ||
       config.segment_bytes % config.block_bytes ||
-      (config.segment_bytes && config.segment_bytes < config.block_bytes))
+      (config.segment_bytes && config.segment_bytes < config.block_bytes) ||
+      (config.device_memory && (!config.segment_bytes || config.lendable)))
     throw std::invalid_argument("invalid committed backing budget/block size");
   const auto count =
       (config.ram_bytes - config.metadata_headroom_bytes) / config.block_bytes;
@@ -503,6 +527,7 @@ CommittedBackingPool::CommittedBackingPool(cache::ResourceLedger& ledger,
   state->segments = std::make_unique<detail::CommittedPages[]>(
       (count + state->segment_blocks - 1) / state->segment_blocks + 1);
   state->ledger = &ledger;
+  state->device_memory = config.device_memory;
   state->admit_segment = std::move(config.admit_segment);
   state->keep_segment = std::move(config.keep_segment);
   if (config.lendable && config.segment_bytes && count &&
@@ -722,6 +747,23 @@ void CommittedBackingPool::GrowAhead(std::size_t reserve_bytes) {
     state_->growing_ahead.store(false);
     state_->growing_ahead.notify_all();
   }
+}
+void CommittedBackingPool::CommitAll() {
+  for (;;) {
+    const auto seen = state_->committed.load(std::memory_order_acquire);
+    if (seen == state_->capacity || !state_->Grow(seen))
+      return;
+  }
+}
+bool CommittedBackingPool::Contains(const void* address) const noexcept {
+  const auto target = reinterpret_cast<std::uintptr_t>(address);
+  for (std::size_t i = 0; i < state_->SegmentCount(); ++i) {
+    const auto base =
+        reinterpret_cast<std::uintptr_t>(state_->segments[i].data);
+    if (base && target >= base && target - base < state_->SegmentBytes(i))
+      return true;
+  }
+  return false;
 }
 void CommittedBackingPool::WaitForGrowth() {
   const std::lock_guard lock(ahead_mutex_);

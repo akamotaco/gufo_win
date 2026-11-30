@@ -75,6 +75,40 @@ QueryDeviceLocalBudget() {
 
 }  // namespace detail
 
+/// Device memory a cache may take where device memory is not host memory.
+/// On Windows HIP's heap (and DXGI's local budget) include shared system
+/// memory beyond the BIOS carve-out; what a cache takes past the carve-out,
+/// WDDM places in system RAM. The dedicated memory this process has not used
+/// yet caps it, less a margin for other processes' video memory. Every
+/// video-memory allocation is also charged to the Windows commit limit, so a
+/// margin of commit stays free: drivers fail command submission when it runs
+/// out (PAL "failed to submit CMD", device_lost, 2026-11-28).
+[[nodiscard]] inline std::uint64_t DedicatedCacheAvailableBytes() {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+  constexpr std::uint64_t kDedicatedMargin = 2 * kGiB;
+  constexpr std::uint64_t kCommitMargin = 8 * kGiB;
+  std::size_t heap_free = 0, heap_total = 0;
+  if (!detail::HipSucceeded(hipMemGetInfo(&heap_free, &heap_total)))
+    return 0;
+  std::uint64_t available = heap_free;
+  if (const auto local = detail::QueryDeviceLocalBudget();
+      local && local->dedicated_bytes) {
+    const std::uint64_t used =
+        heap_total > heap_free ? heap_total - heap_free : 0;
+    const std::uint64_t cap =
+        local->dedicated_bytes > used + kDedicatedMargin
+            ? local->dedicated_bytes - used - kDedicatedMargin
+            : 0;
+    available = available < cap ? available : cap;
+  }
+  if (const auto commit = platform::QueryCommitAvailable()) {
+    const std::uint64_t cap =
+        *commit > kCommitMargin ? *commit - kCommitMargin : 0;
+    available = available < cap ? available : cap;
+  }
+  return available;
+}
+
 /// Reads the memory a state-capacity check admits against, on the current
 /// device. Returns nullopt only when hipMemGetInfo fails, as the check did
 /// before; a later failure leaves HIP's own figure in `free_bytes`.

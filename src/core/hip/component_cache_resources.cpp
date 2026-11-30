@@ -10,9 +10,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "src/cache/streaming.hpp"
 #include "src/core/hip/committed_backing.hpp"
@@ -21,6 +23,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/state_memory.hpp"
 #include "src/core/hip/transfer_pool.hpp"
+#include "src/core/platform/pages.hpp"
 #include "src/mem/ledger.hpp"
 #include "src/mem/lendable.hpp"
 #include "src/mem/remap_barrier.hpp"
@@ -50,6 +53,13 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // restore or capture.
     hip::TransferPool background{8, 1};
     std::unique_ptr<hip::CommittedBackingPool> pool;
+    // Device memory for the payloads of `device_components`. Null where
+    // device memory is host memory, or none was asked for or fits.
+    std::unique_ptr<hip::CommittedBackingPool> device_pool;
+    std::set<std::uint32_t> device_components;
+    [[nodiscard]] bool OnDevice(cache::ComponentId id) const {
+      return device_pool && device_components.contains(id.value);
+    }
     // Keeps checkpoint rows in the session pages that hold them; null where
     // rows are copied to the pool instead.
     std::shared_ptr<mem::SharedRows> shared;
@@ -311,6 +321,60 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
         " backing=" + (backing->pool->Lends() ? "state_pages" : "host_pages") +
         " prepare_ms=" + std::to_string(prepare_ms));
   };
+  if (hooks.device_component && hooks.device_available &&
+      !platform::DevicePagesUseHostMemory()) {
+    for (const auto& d : result->adapter->Components())
+      if (hooks.device_component(d.id))
+        backing->device_components.insert(d.id.value);
+    result->commit_device_backing =
+        [backing, &ledger, hooks,
+         adapter = result->adapter.get()](std::size_t budget) -> std::size_t {
+      const auto plan = adapter->BackingPlan(budget);
+      if (plan.size() != 1 || backing->device_components.empty() ||
+          backing->device_pool)
+        return 0;
+      const auto& allocation = plan.front();
+      const auto block = allocation.block_bytes;
+      std::size_t largest = 0;
+      for (const auto id : backing->device_components)
+        largest = std::max(largest, backing->component_classes.at(id));
+      // Separate allocations bound one refused segment, and one ledger lock
+      // bounds one segment's search.
+      const auto target =
+          std::max<std::size_t>(std::size_t{1} << 30, 2 * largest) / block;
+      const auto parts =
+          std::max<std::size_t>((allocation.blocks + target - 1) / target, 1);
+      const auto segment = (allocation.blocks + parts - 1) / parts * block;
+      // Committed in full here and closed afterwards: device memory taken
+      // while serving could push session or scratch memory to system RAM.
+      const auto closed = std::make_shared<std::atomic<bool>>(false);
+      const auto before = ledger.Snapshot().ram_bytes;
+      try {
+        auto pool = std::make_unique<hip::CommittedBackingPool>(
+            ledger,
+            hip::BackingPoolConfig{
+                .ram_bytes = allocation.blocks * block +
+                             allocation.metadata_bytes,
+                .block_bytes = block,
+                .metadata_headroom_bytes = allocation.metadata_bytes,
+                .segment_bytes = segment,
+                .admit_segment =
+                    [closed, available = hooks.device_available](
+                        std::size_t bytes) {
+                      return !closed->load(std::memory_order_acquire) &&
+                             available() >= bytes;
+                    },
+                .device_memory = true});
+        pool->CommitAll();
+        closed->store(true, std::memory_order_release);
+        if (pool->CommittedBytes())
+          backing->device_pool = std::move(pool);
+      } catch (const std::bad_alloc&) {
+        // The payloads stay in the host backing.
+      }
+      return backing->device_pool ? ledger.Snapshot().ram_bytes - before : 0;
+    };
+  }
   backing->shared = mem::CreateSharedRows();
   backing->info = hooks.info;
   if (hooks.info)
@@ -397,6 +461,13 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
       };
     result->settle = [shared = backing->shared] { shared->Sweep(); };
   }
+  if (result->commit_device_backing)
+    // Device backing has no host view either; a disk write copies it out
+    // through its stream.
+    result->device_only = [backing](const void* address) {
+      return (backing->shared && backing->shared->Contains(address)) ||
+             (backing->device_pool && backing->device_pool->Contains(address));
+    };
   result->release_host = [backing](std::size_t bytes) -> std::size_t {
     // Evicted checkpoints' shared pages are back in the state pool; their
     // park addresses still map them until swept.
@@ -425,7 +496,17 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     backing->pool->GrowAhead(bytes);
   };
   result->await_capture = [backing] { backing->pool->WaitWhileGrowingAhead(); };
-  result->can_capture = [backing](auto payloads) {
+  result->can_capture = [backing](
+                            std::span<const cache::PayloadRequest> payloads) {
+    if (backing->device_pool) {
+      std::vector<cache::PayloadRequest> device, host;
+      for (const auto& payload : payloads)
+        (backing->OnDevice(payload.component) ? device : host)
+            .push_back(payload);
+      return backing->device_pool->CanFit(device) &&
+             backing->pool->CanFit(
+                 host, backing->shared_bytes.load(std::memory_order_relaxed));
+    }
     return backing->pool->CanFit(
         payloads, backing->shared_bytes.load(std::memory_order_relaxed));
   };
@@ -450,9 +531,12 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
         request.category == cache::ResourceCategory::kBackingAssigned
             ? cache::ResourceCategory::kBackingAssigned
             : request.category;
+    auto* const pool = backing->OnDevice(request.component)
+                           ? backing->device_pool.get()
+                           : backing->pool.get();
     const auto segments = backing->pool->PageCommitAllocations();
     const auto started = std::chrono::steady_clock::now();
-    auto block = backing->pool->TryAcquire(category, request.bytes);
+    auto block = pool->TryAcquire(category, request.bytes);
     // Backing committed where a page was given back to the host reaches the
     // device only after the remap barrier; two atomic reads otherwise.
     if (backing->shared)
@@ -479,7 +563,7 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
           owner->Convert();
           return std::move(*owner).TakePayload();
         },
-        backing->pool.get(),
+        pool,
         [owner, request](cache::SlotLease& lease, auto source) {
           return cache::Payload::Borrowed(
               std::move(*owner).Borrow(lease, request.component, request.first,

@@ -736,10 +736,25 @@ public:
       hooks.transfer_streams = transfers->native_streams;
       hooks.transfer_leases = transfers->leases;
     }
+    auto adapter = std::make_unique<Inkling2CacheAdapter>(
+        engine_, identity_, durable_, engine_->ubatch());
+    // Rows, the target's and the drafter's, are only ever copied by the
+    // device. The host writes or reads the small private states.
+    std::vector<std::uint32_t> rows;
+    for (const auto& d : adapter->Components())
+      if (cache::HasRows(d.kind))
+        rows.push_back(d.id.value);
+    hooks.device_component = [rows = std::move(rows)](cache::ComponentId id) {
+      return std::ranges::find(rows, id.value) != rows.end();
+    };
+    // Room for scratch that grows after loading, beside the query's margins.
+    hooks.device_available = []() -> std::uint64_t {
+      constexpr std::uint64_t kScratch = std::uint64_t{4} << 30;
+      const auto available = gufo::hip::DedicatedCacheAvailableBytes();
+      return available > kScratch ? available - kScratch : 0;
+    };
     return gufo::hip::CreateHipComponentCacheResources(
-        std::make_unique<Inkling2CacheAdapter>(engine_, identity_, durable_,
-                                               engine_->ubatch()),
-        ledger, std::move(hooks));
+        std::move(adapter), ledger, std::move(hooks));
   }
   [[nodiscard]] std::unique_ptr<g::TextRunnerState> BindComponentState(
       cache::Adapter& adapter, cache::Slot& slot) const override {

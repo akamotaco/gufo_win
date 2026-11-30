@@ -50,6 +50,9 @@ public:
       std::size_t ram_bytes) const override {
     return layout_.BackingPlan(ram_bytes);
   }
+  // Whether only the device copies this component's payloads. The others
+  // are written by the host: metadata, the frontier and pending features.
+  [[nodiscard]] bool DeviceCopied(cache::ComponentId) const;
   // Prompt-capture bytes the live slots pinned and charged to the ledger.
   // Read at startup; a later StopPinning leaves it overstated.
   [[nodiscard]] std::size_t PinnedCaptureBytes() const noexcept {

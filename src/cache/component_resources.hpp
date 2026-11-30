@@ -84,6 +84,12 @@ struct ComponentCacheResources {
   // payload backing uncommitted until serving selects the post-slot budget,
   // then commits up to kPreparedBackingBytes of it before returning.
   std::function<void(std::size_t)> commit_backing;
+  // Optional: commits up to this many ledger bytes of device memory for the
+  // payloads the model keeps there, where device memory is not host memory,
+  // and returns the ledger bytes it took; zero when none was committed. Call
+  // once, after commit_backing and before serving. The size is then fixed;
+  // once it is nonzero, those payloads use no other backing.
+  std::function<std::size_t(std::size_t)> commit_device_backing;
   // Optional: the payload backing committed so far, in bytes. Growth beyond
   // it can be refused (host or device-heap reserves), so serving logs it
   // beside the budget.

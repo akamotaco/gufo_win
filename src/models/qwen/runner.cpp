@@ -671,17 +671,28 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram) const override {
     (void)ram;
+    auto owned = std::make_unique<models::qwen::ContinuationAdapter>(
+        model_, max_context_, component_identity_, execution_policy_,
+        dflash_model_,
+        hip::QwenDFlashGpuDraftConfig{
+            .max_context = max_context_,
+            .max_draft_tokens = speculative_options_.max_draft_tokens,
+            .policy = dflash_policy_,
+            .max_copy_rows = copy_rows_},
+        &ledger);
+    auto hooks = HipComponentCacheHooks();
+    // Called only while the resources are created, when the adapter lives.
+    hooks.device_component = [qwen = owned.get()](cache::ComponentId id) {
+      return qwen->DeviceCopied(id);
+    };
+    // Room for scratch that grows after loading, beside the query's margins.
+    hooks.device_available = []() -> std::uint64_t {
+      constexpr std::uint64_t kScratch = std::uint64_t{4} << 30;
+      const auto available = hip::DedicatedCacheAvailableBytes();
+      return available > kScratch ? available - kScratch : 0;
+    };
     auto resources = hip::CreateHipComponentCacheResources(
-        std::make_unique<models::qwen::ContinuationAdapter>(
-            model_, max_context_, component_identity_, execution_policy_,
-            dflash_model_,
-            hip::QwenDFlashGpuDraftConfig{
-                .max_context = max_context_,
-                .max_draft_tokens = speculative_options_.max_draft_tokens,
-                .policy = dflash_policy_,
-                .max_copy_rows = copy_rows_},
-            &ledger),
-        ledger, HipComponentCacheHooks());
+        std::move(owned), ledger, std::move(hooks));
     // Qwen's 256-row chunks are small. Preserve a bounded group before
     // waiting, instead of synchronizing every half-MiB range individually.
     resources->reassignment_batch_size = 16;

@@ -100,32 +100,7 @@ bool CacheUsesDedicatedHeap() {
 uint64_t CacheAvailableBytes() {
   if (!CacheUsesDedicatedHeap())
     return gufo::ext::HostAvailableBytes();
-  size_t heap_free = 0, heap_total = 0;
-  if (hipMemGetInfo(&heap_free, &heap_total) != hipSuccess) {
-    (void)hipGetLastError();
-    return 0;
-  }
-  // On Windows HIP's heap (and DXGI's local budget) include shared system
-  // memory beyond the BIOS carve-out; what the cache takes past the carve-out,
-  // WDDM places in system RAM. The dedicated memory this process has not used
-  // yet caps it, less a margin for other processes' video memory.
-  constexpr uint64_t kDedicatedMargin = 2 * kGiB;
-  if (const auto local = gufo::hip::detail::QueryDeviceLocalBudget();
-      local && local->dedicated_bytes) {
-    const uint64_t used = heap_total > heap_free ? heap_total - heap_free : 0;
-    const uint64_t cap = local->dedicated_bytes > used + kDedicatedMargin
-                             ? local->dedicated_bytes - used - kDedicatedMargin
-                             : 0;
-    heap_free = std::min<uint64_t>(heap_free, cap);
-  }
-  // Every video-memory allocation is also charged to the Windows commit limit.
-  // The cache keeps a margin of it free: drivers fail command submission when
-  // commit runs out (PAL "failed to submit CMD", device_lost, 2026-11-28).
-  constexpr uint64_t kCommitMargin = 8 * kGiB;
-  if (const auto commit = platform::QueryCommitAvailable())
-    heap_free = std::min<uint64_t>(
-        heap_free, *commit > kCommitMargin ? *commit - kCommitMargin : 0);
-  return heap_free;
+  return gufo::hip::DedicatedCacheAvailableBytes();
 }
 
 namespace {
