@@ -367,7 +367,7 @@ struct Engine::Impl {
   // WMMA path from a full chunk: at 8 rows the head's per-row GEMV runs 4 to 7
   // waves per SIMD and streams about 150 GB/s, WMMA about 195 GB/s (the
   // one-input projections and the output matrix stay faster per row)
-  static constexpr int kMmaHeadRows = kChunk;
+  static constexpr int kMmaHeadRows = 6;
   // verification steps from this many rows group the MoE pairs by expert
   // (consecutive rows of a session share most of their experts; several
   // sessions' rows share fewer)
@@ -1561,7 +1561,7 @@ struct Engine::Impl {
         }
       }
       const int ni = three ? 3 : 1;
-      if (nb >= (three ? kChunk : kMmaRows)) {
+      if (nb >= (three ? kMmaHeadRows : kMmaRows)) {
         // one weight read for all rows, int8 WMMA
         fs::QuantRows(ds, kEmbd, d_in, ni, kSIn, nb, d_qa, d_qs);
         if (!fs::ProjMma(ds, ps, d_qa, d_qs, ni, d_proj, nb, kSIn, kSProj,
@@ -1795,10 +1795,8 @@ struct Engine::Impl {
     // weights read once for all its pairs. Fewer rows, and other sessions'
     // decode rows (which share fewer experts), run per pair.
     if (F.moe >= 0 &&
-        (nb >= kChunk ||
-         (verify_mode &&
-          nb >= (verify_one_session ? kGroupedVerifyRows
-                                    : kGroupedBatchVerifyRows)))) {
+        (nb >= kGroupedBatchVerifyRows ||
+         (verify_mode && verify_one_session && nb >= kGroupedVerifyRows))) {
       const int slots = std::min(E, 8 * nb);
       fs::MoeRouteGroup(ds, d_ids8, 8 * nb, d_groups);
       fs::MoeQuantGrouped(ds, F.moe, d_h, nb, kEmbd, d_groups);
