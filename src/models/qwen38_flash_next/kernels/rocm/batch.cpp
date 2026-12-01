@@ -871,8 +871,7 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
   if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
-      !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+                       error))
     return false;
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
@@ -891,6 +890,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                        l.ffn_gate_exps.data, l.ffn_up_exps.data, x, base.ids,
                        base.gate_e, c.expert_ff, c.hidden_size, rows,
                        c.num_experts, c.num_experts_used, stream_);
+    if (!DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+      return false;
     if (gu_rc != 0 || qfn_mmq_moe_vec(static_cast<int>(l.ffn_down_exps.type),
                                       l.ffn_down_exps.data, base.gate_e,
                                       base.ids, base.down_e, c.hidden_size,
@@ -902,6 +903,8 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                 c.num_experts_used, c.hidden_size, stream_);
     return true;
   }
+  if (!DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+    return false;
   for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
     UseScratch(RowScratch(base, r));
     const bool ok = MoeExperts(l, x + std::size_t{r} * c.hidden_size,
@@ -1395,7 +1398,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
     }
     UseScratch(base);
-    return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
+    return HcMixBatch(model_->hc_head(), base.res, normed, base.mixed, nullptr,
                       rows, error) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows, error);
   };

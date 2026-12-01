@@ -463,6 +463,25 @@ std::uint32_t Session::ContextSize() const noexcept {
   return session_->max_context();
 }
 
+void Session::EnsureLogits() const noexcept {
+  if (!logits_deferred_)
+    return;
+  logits_deferred_ = false;
+  pending_greedy_anchor_.reset();
+  if (model_ && model_->executor_) {
+    std::string ignored;
+    (void)model_->executor_->ReadVerificationRows(deferred_frontier_row_,
+                                                  logits_, &ignored);
+  }
+}
+
+std::span<const float> Session::Logits() const noexcept {
+  if (!valid_)
+    return {};
+  EnsureLogits();
+  return std::span<const float>(logits_);
+}
+
 void Session::Reset() {
   ResetImpl(false);
 }
@@ -471,6 +490,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   if (continuation_hooks_)
     continuation_hooks_->BeforeReset();
   valid_ = false;
+  ClearDeferredFrontier();
   session_->Reset(reuse_mtp);
   tokens_.clear();
   ForgetDraftVocab();
@@ -541,6 +561,7 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   }
   if (!session_->CheckCancellation(error_msg))
     return nullptr;
+  EnsureLogits();
   return SaveSnapshotImpl(*session_, tokens_, logits_, KeptHiddenRows(),
                           error_msg, mode);
 }
@@ -699,6 +720,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
+  ClearDeferredFrontier();
   logits_ = std::move(logits);
   hidden_base_ = info.position - info.hidden_rows;
   draft_token_ = 0;
@@ -923,6 +945,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         rest.size() <= exec.pass_rows() ? std::size_t{exec.pass_rows()}
                                         : model_->PassChunk(),
         rest.size()));
+    ClearDeferredFrontier();
     if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode, error_msg,
                       views, next)) {
       return false;
@@ -1258,9 +1281,22 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     result->stop = true;
     return true;
   }
-  const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
-  auto anchor_logprobs =
-      sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
+  std::int32_t anchor = 0;
+  std::optional<sampling::TokenLogprobs> anchor_logprobs;
+  if (pending_greedy_anchor_.has_value() &&
+      sampler.config().temperature == 0.0F && !sampler.config().logprobs &&
+      !sampler.HasConstraint() &&
+      sampler.CanSelectArgmax(
+          static_cast<sampling::TokenId>(*pending_greedy_anchor_),
+          /*penalties_applied=*/true)) {
+    anchor = *pending_greedy_anchor_;
+    ClearDeferredFrontier();
+  } else {
+    EnsureLogits();
+    anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
+    anchor_logprobs =
+        sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
+  }
   if (is_stop(anchor)) {
     result->terminal_logprobs = std::move(anchor_logprobs);
     result->stop = true;
@@ -1417,11 +1453,26 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
-  std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows - 1> greedy{};
-  if (gpu_greedy &&
-      !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
-                                 std::span(chain).subspan(1), error_msg)) {
-    return false;
+  std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows> greedy{};
+  const bool want_extra_frontier =
+      gpu_greedy && pending.policy_concurrency <= 1 && k <= 7 &&
+      !sampler.config().logprobs && !sampler.HasConstraint();
+  const std::uint32_t greedy_rows = want_extra_frontier ? k : k - 1;
+  if (gpu_greedy) {
+    if (want_extra_frontier) {
+      std::array<std::int32_t, 7> ext_drafts{};
+      for (std::uint32_t i = 0; i < k - 1; ++i)
+        ext_drafts[i] = chain[i + 1];
+      if (!exec.GreedyMtpPredictions(std::span(greedy).first(k), sampler,
+                                     std::span(ext_drafts).first(k),
+                                     error_msg)) {
+        return false;
+      }
+    } else if (!exec.GreedyMtpPredictions(std::span(greedy).first(k - 1),
+                                          sampler, std::span(chain).subspan(1),
+                                          error_msg)) {
+      return false;
+    }
   }
   std::uint32_t keep = 1;
   std::optional<std::int32_t> correction;
@@ -1547,14 +1598,27 @@ bool Session::FinishDecode(const DecodeRequest& request,
           std::span<const float>(raw).subspan((keep - 1) * vocab, vocab),
           *stop_token, sampler.config().logprobs);
   }
+  const bool can_defer_frontier =
+      pending.policy_concurrency <= 1 && gpu_greedy && !cpu_rows &&
+      !sampler.config().logprobs && !sampler.HasConstraint() &&
+      !result->stop && keep <= greedy_rows &&
+      std::isfinite(greedy[keep - 1].value);
   if (!exec.Rollback(
           *session_, keep, error_msg,
-          gpu_verification && !cpu_rows ? logits_.data() : nullptr)) {
+          gpu_verification && !cpu_rows && !can_defer_frontier ? logits_.data()
+                                                               : nullptr)) {
     return false;
   }
-  if (!gpu_verification || cpu_rows) {
-    std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
-                logits_.begin());
+  if (can_defer_frontier) {
+    pending_greedy_anchor_ = greedy[keep - 1].index;
+    deferred_frontier_row_ = keep - 1;
+    logits_deferred_ = true;
+  } else {
+    ClearDeferredFrontier();
+    if (!gpu_verification || cpu_rows) {
+      std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
+                  logits_.begin());
+    }
   }
   hidden_base_ = base;
   tokens_.insert(tokens_.end(), chain.begin(), chain.begin() + keep);

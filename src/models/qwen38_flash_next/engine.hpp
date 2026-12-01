@@ -270,9 +270,7 @@ public:
   [[nodiscard]] static bool EvaluateBatch(
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
-  [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
-  }
+  [[nodiscard]] std::span<const float> Logits() const noexcept;
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
   [[nodiscard]] std::span<const std::int32_t> Tokens() const noexcept {
@@ -406,7 +404,15 @@ private:
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  mutable std::vector<float> logits_;
+  mutable std::optional<std::int32_t> pending_greedy_anchor_;
+  mutable std::uint32_t deferred_frontier_row_{0};
+  mutable bool logits_deferred_{false};
+  void EnsureLogits() const noexcept;
+  void ClearDeferredFrontier() const noexcept {
+    pending_greedy_anchor_.reset();
+    logits_deferred_ = false;
+  }
   std::int32_t draft_token_{0};
   float draft_confidence_{1.0F};  ///< the head's probability of draft_token_
   std::vector<float> verify_logits_;

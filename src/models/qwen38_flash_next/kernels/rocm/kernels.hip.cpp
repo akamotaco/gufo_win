@@ -1758,8 +1758,12 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
       if (t == 0) {
         snap += static_cast<std::size_t>(h) * d * d + j * d + i0;
 #pragma unroll
-        for (std::uint32_t i = 0; i < slice; ++i)
-          snap[i] = row[i];
+        for (std::uint32_t i = 0; i < slice; ++i) {
+          if constexpr (kBatch)
+            __builtin_nontemporal_store(row[i], &snap[i]);
+          else
+            snap[i] = row[i];
+        }
       } else {
         if (j == 0 && h < k_heads) {
 #pragma unroll
@@ -1778,7 +1782,10 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   }
 #pragma unroll
   for (std::uint32_t i = 0; i < slice; ++i) {
-    S[i] = row[i];
+    if constexpr (kBatch)
+      __builtin_nontemporal_store(row[i], &S[i]);
+    else
+      S[i] = row[i];
   }
 }
 

@@ -5188,10 +5188,10 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
             ? 0
             : std::min(session.blocks_, session.position_ / c.compress_ratio);
   }
-  if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
-    return false;
-  }
   if (logits != nullptr) {
+    if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
+      return false;
+    }
     std::copy_n(logits_host_, c.vocab_size, logits);
   }
   return true;
