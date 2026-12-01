@@ -2928,6 +2928,138 @@ __global__ void SelectScoreKernel(const float* q, const __half* blocks,
   scores[std::size_t{t0} * max_blocks + b] = total;
 }
 
+// Prefill indexer scoring via two-term FP16 Ozaki split (q = q_hi + q_lo) on
+// gfx1151 FP16 WMMA cores. Preserves ~22-bit mantissa accuracy against the
+// already-FP16 block keys while running on the 55 TFLOP/s matrix pipeline and
+// reusing each block key across 32 tokens and all four heads.
+__global__ void __launch_bounds__(256)
+    SelectScoreWmmaKernel(const float* __restrict__ q,
+                          const __half* __restrict__ blocks,
+                          float* __restrict__ scores, std::uint32_t n_tokens,
+                          const std::uint32_t* __restrict__ start_pos,
+                          std::uint32_t first_token, std::uint32_t ratio,
+                          std::uint32_t budget, std::uint32_t max_blocks) {
+  constexpr std::uint32_t kTokenTile = 32;
+  constexpr std::uint32_t kWaves = 8;
+  constexpr std::uint32_t kBlockTile = kWaves * 16;  // 128 blocks/workgroup
+  constexpr std::uint32_t kQLdsStride = kSelectDim + 8;
+
+  const std::uint32_t t_base = blockIdx.x * kTokenTile;
+  const std::uint32_t b_wg = blockIdx.y * kBlockTile;
+  if (t_base >= n_tokens || b_wg >= max_blocks)
+    return;
+  const std::uint32_t t_last =
+      t_base + kTokenTile - 1 < n_tokens ? t_base + kTokenTile - 1 : n_tokens - 1;
+  const std::uint32_t sp = *start_pos + first_token;
+  const std::uint32_t max_complete = (sp + t_last + 1) / ratio;
+  if (max_complete <= budget || b_wg >= max_complete)
+    return;
+
+  const std::uint32_t wave = threadIdx.x >> 5;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t sub = lane & 15u;
+  const std::uint32_t half_id = lane >> 4;
+  const std::uint32_t b = b_wg + wave * 16 + sub;
+  const std::uint32_t limit =
+      max_complete < max_blocks ? max_complete : max_blocks;
+
+  // Load 16 blocks x 128 FP16 dims once per wave; reused across 4 heads x 2
+  // 16-token tiles.
+  v16h b_frag[8];
+  if (b < limit) {
+    const __half* bp = blocks + std::size_t{b} * kSelectDim;
+#pragma unroll
+    for (unsigned ks = 0; ks < 8; ++ks)
+      b_frag[ks] = LoadFrag(bp + ks * 16);
+  } else {
+#pragma unroll
+    for (unsigned ks = 0; ks < 8; ++ks)
+      b_frag[ks] = v16h{};
+  }
+
+  __shared__ __half q_hi[kTokenTile][kQLdsStride];
+  __shared__ __half q_lo[kTokenTile][kQLdsStride];
+
+  v8f total0{};
+  v8f total1{};
+
+  for (unsigned h = 0; h < kSelectHeads; ++h) {
+    // Cooperatively load 32 tokens x 128 FP32 queries (4 float4/thread) and
+    // split each into q_hi + q_lo in LDS.
+#pragma unroll
+    for (unsigned step = 0; step < 4; ++step) {
+      const std::uint32_t idx = threadIdx.x + step * 256;
+      const std::uint32_t tr = idx >> 5;
+      const std::uint32_t k4 = (idx & 31u) << 2;
+      __half hh[4] = {};
+      __half hl[4] = {};
+      if (t_base + tr < n_tokens) {
+        const float4 v = *reinterpret_cast<const float4*>(
+            q + ((std::size_t{t_base + tr} * kSelectHeads + h) * kSelectDim) +
+            k4);
+        const float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+          const __half hi = __float2half_rn(vals[j]);
+          hh[j] = hi;
+          hl[j] = __float2half_rn(vals[j] - __half2float(hi));
+        }
+      }
+      *reinterpret_cast<uint2*>(&q_hi[tr][k4]) =
+          *reinterpret_cast<const uint2*>(hh);
+      *reinterpret_cast<uint2*>(&q_lo[tr][k4]) =
+          *reinterpret_cast<const uint2*>(hl);
+    }
+    __syncthreads();
+
+    v8f d0{};
+    v8f d1{};
+    // Accumulate low-order terms first, then high-order terms into FP32.
+#pragma unroll
+    for (unsigned ks = 0; ks < 8; ++ks) {
+      const v16h a0 = LoadFrag(&q_lo[sub][ks * 16]);
+      const v16h a1 = LoadFrag(&q_lo[16 + sub][ks * 16]);
+      d0 = Wmma(a0, b_frag[ks], d0);
+      d1 = Wmma(a1, b_frag[ks], d1);
+      if ((ks & 1u) == 1u)
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (unsigned ks = 0; ks < 8; ++ks) {
+      const v16h a0 = LoadFrag(&q_hi[sub][ks * 16]);
+      const v16h a1 = LoadFrag(&q_hi[16 + sub][ks * 16]);
+      d0 = Wmma(a0, b_frag[ks], d0);
+      d1 = Wmma(a1, b_frag[ks], d1);
+      if ((ks & 1u) == 1u)
+        __builtin_amdgcn_sched_barrier(0);
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      total0[i] += fmaxf(d0[i], 0.0F);
+      total1[i] += fmaxf(d1[i], 0.0F);
+    }
+    __syncthreads();
+  }
+
+  if (b < limit) {
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const std::uint32_t t0 = t_base + 2 * i + half_id;
+      if (t0 < n_tokens) {
+        const std::uint32_t c0 = (sp + t0 + 1) / ratio;
+        if (c0 > budget && b < c0)
+          scores[std::size_t{t0} * max_blocks + b] = total0[i];
+      }
+      const std::uint32_t t1 = t_base + 16 + 2 * i + half_id;
+      if (t1 < n_tokens) {
+        const std::uint32_t c1 = (sp + t1 + 1) / ratio;
+        if (c1 > budget && b < c1)
+          scores[std::size_t{t1} * max_blocks + b] = total1[i];
+      }
+    }
+  }
+}
+
 /// Locate a descending histogram rank cooperatively over kBins bins with a
 /// kBlock-thread block. Each thread owns consecutive bins (threads past the
 /// bins own none); state receives the bin, its remaining rank and count.
@@ -10038,10 +10170,17 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
   // launch passes its live range, sparing the empty workgroups.
   const std::uint32_t grid_blocks =
       live_blocks != 0 ? std::min(live_blocks, max_blocks) : max_blocks;
-  const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
-  hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
-                     blocks, scores, n_tokens, start_pos, first_token, ratio,
-                     budget, max_blocks);
+  if (n_tokens >= 16) {
+    const dim3 grid((n_tokens + 31) / 32, (grid_blocks + 127) / 128);
+    hipLaunchKernelGGL(SelectScoreWmmaKernel, grid, dim3(kThreads), 0, stream,
+                       q, blocks, scores, n_tokens, start_pos, first_token,
+                       ratio, budget, max_blocks);
+  } else {
+    const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
+    hipLaunchKernelGGL(SelectScoreKernel, grid, dim3(kThreads), 0, stream, q,
+                       blocks, scores, n_tokens, start_pos, first_token, ratio,
+                       budget, max_blocks);
+  }
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
   const auto mark = n_tokens <= 4 ? SelectMarkKernel<kNarrowMarkThreads>
                                   : SelectMarkKernel<kThreads>;
