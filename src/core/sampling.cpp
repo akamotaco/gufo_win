@@ -1024,8 +1024,78 @@ void SamplerState::Accept(std::span<const TokenId> tokens) {
     history_.insert(history_.end(), tokens.begin(), tokens.end());
     TrimHistory();
   }
-  RebuildPenaltyCounts();
+  if (config_.repeat_penalty != 1.0F) {
+    RebuildPenaltyCounts();
+  }
 }
+
+namespace {
+
+void FilterSelectedCandidates(
+    const SamplingConfig& config, std::vector<Probability>* candidates_ptr,
+    std::optional<std::size_t> top_p_keep = std::nullopt) {
+  auto& candidates = *candidates_ptr;
+  std::size_t keep = candidates.size();
+  const std::size_t minimum = MinimumKept(config, candidates.size());
+  if (config.top_p < 1.0F && keep > 1) {
+    if (!top_p_keep) {
+      const double maximum = candidates.front().value;
+      double sum = 0.0;
+      for (const auto& candidate : candidates)
+        sum += std::exp((candidate.value - maximum) / config.temperature);
+      top_p_keep = TopPKeep(candidates, config.temperature, minimum,
+                            static_cast<double>(config.top_p) * sum);
+    }
+    keep = *top_p_keep;
+  }
+  if (config.min_p > 0.0F && keep > 1) {
+    const double threshold = candidates.front().value +
+                             static_cast<double>(config.temperature) *
+                                 std::log(static_cast<double>(config.min_p));
+    std::size_t min_p_keep = 0;
+    while (min_p_keep < keep && candidates[min_p_keep].value >= threshold) {
+      ++min_p_keep;
+    }
+    keep = std::min(keep, std::max(min_p_keep, minimum));
+  }
+  candidates.resize(keep);
+}
+
+double NormalizeSelectedCandidates(const SamplingConfig& config,
+                                   std::vector<Probability>* candidates_ptr) {
+  auto& candidates = *candidates_ptr;
+  const double maximum = candidates.front().value;
+  double total = 0;
+  for (auto& candidate : candidates) {
+    candidate.value = std::exp((candidate.value - maximum) / config.temperature);
+    total += candidate.value;
+  }
+  return total;
+}
+
+void PrepareSelectedCandidates(const SamplingConfig& config,
+                               const std::vector<TokenPenalty>& penalty_counts,
+                               std::span<const float> logits,
+                               std::vector<Probability>* candidates) {
+  thread_local LogitRowScratch row_scratch;
+  const LogitRow row(logits, config, penalty_counts, &row_scratch);
+  const std::size_t minimum_keep = std::max<std::size_t>(config.min_keep, 1);
+  std::optional<std::size_t> top_p_keep;
+  if (config.top_k > 0) {
+    row.Collect(
+        std::min(logits.size(),
+                 std::max<std::size_t>(static_cast<std::size_t>(config.top_k),
+                                       minimum_keep)),
+        candidates);
+  } else if (config.top_p < 1.0F && logits.size() > 1024) {
+    top_p_keep = SelectTopP(row, config, candidates);
+  } else {
+    row.Collect(logits.size(), candidates);
+  }
+  FilterSelectedCandidates(config, candidates, top_p_keep);
+}
+
+}  // namespace
 
 SamplingDistribution SamplerState::Distribution(
     std::span<const float> logits) const {
@@ -1060,21 +1130,15 @@ SamplingDistribution SamplerState::Distribution(
   const bool needs_floor = config_.min_p > 0 && config_.min_keep > 1;
   if (config_.top_k == 0 && config_.top_p == 1 && !needs_floor)
     return LinearDistribution(logits);
-  auto working = *this;
-  working.PrepareSelected(logits);
-  return working.SelectedDistribution();
+  std::vector<Probability> candidates;
+  PrepareSelectedCandidates(config_, penalty_counts_, logits, &candidates);
+  const double total = NormalizeSelectedCandidates(config_, &candidates);
+  return SamplingDistribution(std::move(candidates), total);
 }
 
 SamplingDistribution SamplerState::SelectedDistribution() {
-  auto& candidates = candidate_scratch_;
-  const double maximum = candidates.front().value;
-  double total = 0;
-  for (auto& candidate : candidates) {
-    candidate.value =
-        std::exp((candidate.value - maximum) / config_.temperature);
-    total += candidate.value;
-  }
-  return SamplingDistribution(std::move(candidates), total);
+  const double total = NormalizeSelectedCandidates(config_, &candidate_scratch_);
+  return SamplingDistribution(std::move(candidate_scratch_), total);
 }
 
 SamplingDistribution SamplerState::DistributionFromCandidates(
@@ -1082,8 +1146,7 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
   config_.Validate();
   if (config_.temperature <= 0 || config_.top_k <= 0 || NeedsConstraintMask())
     throw std::invalid_argument("compact target requires unconstrained top-k");
-  auto working = *this;
-  auto& candidates = working.candidate_scratch_;
+  std::vector<Probability> candidates;
   candidates.reserve(logits.size());
   for (const auto& candidate : logits) {
     if (!std::isfinite(candidate.value))
@@ -1103,8 +1166,9 @@ SamplingDistribution SamplerState::DistributionFromCandidates(
   std::partial_sort(candidates.begin(), candidates.begin() + keep,
                     candidates.end(), IsBetterProbability);
   candidates.resize(keep);
-  working.FilterSelected();
-  return working.SelectedDistribution();
+  FilterSelectedCandidates(config_, &candidates);
+  const double total = NormalizeSelectedCandidates(config_, &candidates);
+  return SamplingDistribution(std::move(candidates), total);
 }
 
 std::optional<SamplingDistribution> SamplerState::TryDistributionFromCandidates(
@@ -1139,9 +1203,7 @@ std::optional<SamplingDistribution> SamplerState::TryDistributionFromCandidates(
   const std::uint8_t* mask_data =
       constraint_mask_ ? constraint_mask_->data() : nullptr;
   const std::size_t mask_size = constraint_mask_ ? constraint_mask_->size() : 0;
-  auto working = *this;
-  auto& candidates = working.candidate_scratch_;
-  candidates.clear();
+  std::vector<Probability> candidates;
   candidates.reserve(std::min<std::size_t>(logits.size(), 128));
   for (const auto& c : logits) {
     if (c.token == UINT32_MAX || !std::isfinite(c.value))
@@ -1172,8 +1234,9 @@ std::optional<SamplingDistribution> SamplerState::TryDistributionFromCandidates(
       candidates.begin() + static_cast<std::ptrdiff_t>(final_keep),
       candidates.end(), IsBetterProbability);
   candidates.resize(final_keep);
-  working.FilterSelected();
-  return working.SelectedDistribution();
+  FilterSelectedCandidates(config_, &candidates);
+  const double total = NormalizeSelectedCandidates(config_, &candidates);
+  return SamplingDistribution(std::move(candidates), total);
 }
 
 SamplingDistribution SamplerState::DistributionConstrainedTopK(
@@ -1190,9 +1253,7 @@ SamplingDistribution SamplerState::DistributionConstrainedTopK(
       logits.size(),
       std::max<std::size_t>(static_cast<std::size_t>(config_.top_k),
                             std::max<std::size_t>(config_.min_keep, 1)));
-  auto working = *this;
-  auto& heap = working.candidate_scratch_;
-  heap.clear();
+  std::vector<Probability> heap;
   heap.reserve(limit);
   std::shared_ptr<const std::vector<std::uint8_t>> mask = constraint_mask_;
   std::size_t allows_calls = 0;
@@ -1251,8 +1312,9 @@ SamplingDistribution SamplerState::DistributionConstrainedTopK(
   if (heap.empty())
     throw std::runtime_error("logit distribution contains no finite values");
   std::sort(heap.begin(), heap.end(), IsBetterProbability);
-  working.FilterSelected();
-  return working.SelectedDistribution();
+  FilterSelectedCandidates(config_, &heap);
+  const double total = NormalizeSelectedCandidates(config_, &heap);
+  return SamplingDistribution(std::move(heap), total);
 }
 
 SamplingDistribution SamplerState::Distribution(
