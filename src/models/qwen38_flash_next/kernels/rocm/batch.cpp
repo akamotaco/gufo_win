@@ -933,6 +933,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 std::string* error) const {
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  wide_gdn_single_ = false;
   DropReadyQ8();
   const Config& c = config();
   if (items.empty() || items.size() > kBatchSessions ||
@@ -1022,10 +1023,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
               1) /
                  kDecodeRows
            : 1U;
+  const bool single_pass_wide_gdn =
+      wide && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4 &&
+      items[0].tokens.size() > 1 && items[0].tokens.size() <= kWideRows;
   if (wide) {
     auto& session = *items[0].session;
     if (session.ngram_snapshots_.size() < items[0].tokens.size() - 1)
       session.ngram_snapshots_.resize(items[0].tokens.size() - 1);
+    if (single_pass_wide_gdn && !EnsureWideGdn(error))
+      return false;
     if (!EnsureWideSegments(segment_count - 1, error))
       return false;
   }
@@ -1260,7 +1266,25 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             return false;
           continue;
         }
-        if (l.linear && wide) {
+        if (l.linear && single_pass_wide_gdn) {
+          const auto& state = session.linear_[il];
+          const float* qkv = l.ssm_in.empty() ? view.qkv : view.qkvz;
+          const float* z =
+              l.ssm_in.empty() ? view.z : view.qkvz + c.SsmConvChannels();
+          const std::uint32_t qkv_stride =
+              l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows;
+          const std::uint32_t z_stride =
+              l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows;
+          if (!GatedDeltaNetWide(
+                  qkv, qkv_stride, z, z_stride, view.alpha_beta,
+                  l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
+                  l.ssm_norm.f32(), state.conv_state, base.conv_scratch,
+                  view.qn, view.kn, view.gdn_raw, state.state, view.gdn_out,
+                  state.state_snapshots.rows[0], wide_gdn_updates_[il],
+                  wide_gdn_conv_tape_[il], n, c.ssm_num_k_heads,
+                  c.ssm_num_v_heads, c.rms_eps, stream_))
+            return Fail(error, "wide GatedDeltaNet launch failed");
+        } else if (l.linear && wide) {
           const auto segs = segments_of(i);
           const std::size_t conv_bytes = std::size_t{c.ssm_conv_kernel - 1} *
                                          c.SsmConvChannels() * sizeof(float);
@@ -1425,6 +1449,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   }
   batch_rows_ = rows;
   wide_rows_ = wide ? rows : 0;
+  wide_gdn_single_ = single_pass_wide_gdn && !items[0].session->Cancelled();
   return true;
 }
 

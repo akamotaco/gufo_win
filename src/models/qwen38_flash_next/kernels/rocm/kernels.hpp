@@ -50,6 +50,24 @@ bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
                       std::uint32_t k_heads, std::uint32_t v_heads,
                       std::uint32_t conv_elems, hipStream_t stream);
 
+/// Rollback inputs of a single-pass wide verification (RestoreWideGdnLayers).
+struct GdnWideRestoreLayers {
+  static constexpr int kMax = 64;
+  float* state[kMax]{};
+  const float* base_row[kMax]{};
+  const float* updates[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
+  int count{0};
+};
+
+/// Replays `keep - 1` contiguous wide update rows from `base_row` into `state`
+/// and copies `conv_src` to `conv` for every layer in one launch.
+bool RestoreWideGdnLayers(const GdnWideRestoreLayers& layers,
+                          std::uint32_t keep, std::uint32_t k_heads,
+                          std::uint32_t v_heads, std::uint32_t conv_elems,
+                          hipStream_t stream);
+
 /// Deferred recurrent-state writes of the fused decode route. A layer's
 /// state is the one in memory followed by `rows` update rows (keys, decays,
 /// betas and errors, GdnRollbackRowFloats(1, ...)) in its ring of
@@ -577,6 +595,22 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         const float* conv_w, const float* a, const float* dt,
                         const float* norm_w, std::uint32_t k_heads,
                         std::uint32_t v_heads, float eps, hipStream_t stream);
+
+/// Runs a single-session wide verification pass (2..64 tokens, 128-wide heads,
+/// 4-tap conv) in one recurrent sweep: reads `state` once, writes the post-row-0
+/// state to `state_row0`, writes compact per-token update rows for t = 1..n-2
+/// contiguously to `state_updates`, records the 3-row initial history followed
+/// by raw qkv rows 0..n-2 to `conv_tape`, and writes final `state` once.
+bool GatedDeltaNetWide(const float* qkv, std::uint32_t qkv_stride,
+                       const float* z, std::uint32_t z_stride,
+                       const float* alpha_beta, const float* conv_w,
+                       const float* a, const float* dt, const float* norm_w,
+                       float* conv_state, float* conv_scratch, float* qn,
+                       float* kn, float* raw, float* state, float* out,
+                       float* state_row0, float* state_updates,
+                       float* conv_tape, std::uint32_t n_tokens,
+                       std::uint32_t k_heads, std::uint32_t v_heads, float eps,
+                       hipStream_t stream);
 
 /// Splits the interleaved [q|gate] projection (rows `qg_stride` apart) into
 /// q [t][heads][d] and gate [t][heads*d]. With non-null `k`, the row

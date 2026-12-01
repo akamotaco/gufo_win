@@ -1904,17 +1904,71 @@ bool Executor::UploadRollbackTable(Session& session,
          Check(hipStreamSynchronize(stream_), "rollback table", error_msg);
 }
 
+std::size_t Executor::WideGdnFloats() const {
+  const auto& c = config();
+  if (c.ssm_head_dim != 128 || c.ssm_conv_kernel != 4 || max_copy_rows() <= 1)
+    return 0;
+  const std::size_t max_rows = max_copy_rows();
+  const std::size_t update_row = GdnRollbackRowFloats(
+      1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
+  const std::size_t updates =
+      ((max_rows > 2 ? (max_rows - 2) * update_row : 0) + 3) / 4 * 4;
+  const std::size_t tape =
+      (std::size_t{c.ssm_conv_kernel - 1} + max_rows - 1) * c.SsmConvChannels();
+  std::size_t floats = 0;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (c.IsLinearLayer(il))
+      floats += updates + tape;
+  }
+  return floats;
+}
+
+bool Executor::EnsureWideGdn(std::string* error_msg) const {
+  if (!wide_gdn_conv_tape_.empty())
+    return true;
+  const auto& c = config();
+  const std::size_t floats = WideGdnFloats();
+  if (floats == 0)
+    return true;
+  float* allocation = nullptr;
+  if (!Check(hip::AllocateDevice(&allocation, floats * sizeof(float)),
+             "wide GDN rollback allocation", error_msg))
+    return false;
+  wide_allocations_.push_back(allocation);
+  const std::size_t max_rows = max_copy_rows();
+  const std::size_t update_row = GdnRollbackRowFloats(
+      1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
+  const std::size_t updates =
+      ((max_rows > 2 ? (max_rows - 2) * update_row : 0) + 3) / 4 * 4;
+  const std::size_t tape =
+      (std::size_t{c.ssm_conv_kernel - 1} + max_rows - 1) * c.SsmConvChannels();
+  wide_gdn_updates_.assign(c.num_layers, nullptr);
+  wide_gdn_conv_tape_.assign(c.num_layers, nullptr);
+  auto* next = allocation;
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (!c.IsLinearLayer(il))
+      continue;
+    wide_gdn_updates_[il] = updates != 0 ? next : nullptr;
+    next += updates;
+    wide_gdn_conv_tape_[il] = next;
+    next += tape;
+  }
+  return true;
+}
+
 std::size_t Executor::WideSegmentFloats() const {
   const auto& c = config();
-  const std::size_t conv =
-      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t full = GdnRollbackRowFloats(
-      0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows =
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
   std::size_t floats = ple * (kRows + 1);
+  if (c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4)
+    return floats;
+  const std::size_t conv =
+      std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
+  const std::size_t full = GdnRollbackRowFloats(
+      0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (!c.IsLinearLayer(il))
       continue;
@@ -1934,6 +1988,7 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
              "wide verification controls", error_msg))
     return false;
   const auto& c = config();
+  const bool single_gdn = c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4;
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const std::size_t full = GdnRollbackRowFloats(
@@ -1944,30 +1999,35 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
   while (wide_segments_.size() < segments) {
     const std::size_t floats = WideSegmentFloats();
-    float* allocation = nullptr;
-    if (!Check(hip::AllocateDevice(&allocation, floats * sizeof(float)),
-               "wide rollback allocation", error_msg))
-      return false;
-    wide_allocations_.push_back(allocation);
     WideSegment seg;
-    seg.conv.resize(c.num_layers);
-    seg.state.resize(c.num_layers);
-    seg.conv_start.resize(c.num_layers, nullptr);
-    seg.state_start.resize(c.num_layers, nullptr);
-    auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
-        continue;
-      seg.conv_start[il] = next;
-      next += conv;
-      seg.state_start[il] = next;
-      next += full;
-      for (std::uint32_t row = 0; row < kRows; ++row) {
-        seg.conv[il].rows[row] = next;
+    float* next = nullptr;
+    if (floats != 0) {
+      float* allocation = nullptr;
+      if (!Check(hip::AllocateDevice(&allocation, floats * sizeof(float)),
+                 "wide rollback allocation", error_msg))
+        return false;
+      wide_allocations_.push_back(allocation);
+      next = allocation;
+    }
+    if (!single_gdn) {
+      seg.conv.resize(c.num_layers);
+      seg.state.resize(c.num_layers);
+      seg.conv_start.resize(c.num_layers, nullptr);
+      seg.state_start.resize(c.num_layers, nullptr);
+      for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+        if (!c.IsLinearLayer(il))
+          continue;
+        seg.conv_start[il] = next;
         next += conv;
-        seg.state[il].rows[row] = next;
-        next += GdnRollbackRowFloats(row, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                                     c.ssm_head_dim);
+        seg.state_start[il] = next;
+        next += full;
+        for (std::uint32_t row = 0; row < kRows; ++row) {
+          seg.conv[il].rows[row] = next;
+          next += conv;
+          seg.state[il].rows[row] = next;
+          next += GdnRollbackRowFloats(row, c.ssm_num_k_heads,
+                                       c.ssm_num_v_heads, c.ssm_head_dim);
+        }
       }
     }
     if (ple != 0) {
@@ -2150,6 +2210,8 @@ std::size_t Executor::DeferredScratchBytes() const {
                                    : 0);
   }
   // Rollback rows of a wide copy verification's later segments.
+  if (wide_gdn_conv_tape_.empty())
+    bytes += WideGdnFloats() * sizeof(float);
   const std::size_t wide_segments = max_copy_rows() / 8;
   if (wide_segments > 1 + wide_segments_.size())
     bytes += (wide_segments - 1 - wide_segments_.size()) * WideSegmentFloats() *
@@ -4339,6 +4401,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  wide_gdn_single_ = false;
   DropReadyQ8();
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
@@ -4610,6 +4673,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto shexp_half = shexp_half_ready_;
   const auto selected = selected_logits_;
   const auto wide_rows = wide_rows_;
+  const auto wide_gdn_single = wide_gdn_single_;
   const auto prefetch_next = prefetch_next_;
   // A decode's Forward clears both on return.
   const bool prefetch_deferred = prefetch_deferred_;
@@ -4703,6 +4767,7 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   shexp_half_ready_ = shexp_half;
   selected_logits_ = selected;
   wide_rows_ = wide_rows;
+  wide_gdn_single_ = wide_gdn_single;
   prefetch_next_ = prefetch_next;
   routed_max_rows_ = routed_max_rows;
   routed_n_tiles_ = routed_n_tiles;
@@ -5049,6 +5114,7 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   if (!MaterializeGdn(session, error_msg, false))
     return false;
   const bool chained = std::exchange(session.chain_spec_, false);
+  const bool wide_single = std::exchange(wide_gdn_single_, false);
   if (session.continuation_hooks_ && keep < n) {
     const auto end = session.spec_base_ + keep;
     session.continuation_hooks_->BeforeWrite(
@@ -5074,8 +5140,8 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const std::size_t state_elems = GdnRollbackRowFloats(
         0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim);
     // A wide verification (ForwardWide) ran consecutive segments of at most
-    // eight rows. Cut back within the segment holding the last kept row;
-    // keeping a whole segment restores the next one's starting state.
+    // eight rows for attention/PLE; linear attention uses single-pass
+    // snapshots when wide_single is set.
     constexpr std::uint32_t kSegment =
         static_cast<std::uint32_t>(sizeof(RollbackRows::rows) /
                                    sizeof(float*)) +
@@ -5083,20 +5149,62 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const std::uint32_t segment = (keep - 1) / kSegment;
     const std::uint32_t local = keep - segment * kSegment;
     const bool whole = local == std::min(kSegment, n - segment * kSegment);
-    if (segment != 0 || whole) {
+    if ((!wide_single || session.ple_history_ != nullptr) &&
+        (segment != 0 || whole)) {
       if (n <= kSegment || wide_segments_.size() < (n - 1) / kSegment) {
         AssignError(error_msg, "rollback outside the wide verification");
         return false;
       }
     }
-    const WideSegment* start = whole ? &wide_segments_[segment] : nullptr;
+    const WideSegment* start =
+        (!wide_single || session.ple_history_ != nullptr) && whole
+            ? &wide_segments_[segment]
+            : nullptr;
     const WideSegment* rows =
-        !whole && segment != 0 ? &wide_segments_[segment - 1] : nullptr;
+        (!wide_single || session.ple_history_ != nullptr) && !whole &&
+                segment != 0
+            ? &wide_segments_[segment - 1]
+            : nullptr;
     const std::size_t slot = local - 1;
     // Within the first segment, the next decode pass rebuilds the state and
     // history from these rows itself (GdnPending); other readers apply the
     // rollback first (MaterializeGdn).
     bool batched = false;
+    if (wide_single) {
+      if (chained || wide_gdn_conv_tape_.size() < session.linear_.size() ||
+          conv_elems > UINT32_MAX) {
+        AssignError(error_msg, "wide rollback outside its pass");
+        return false;
+      }
+      const auto channels = c.SsmConvChannels();
+      GdnWideRestoreLayers batch;
+      const auto flush = [&]() {
+        if (batch.count == 0)
+          return true;
+        const bool ok = RestoreWideGdnLayers(
+            batch, keep, c.ssm_num_k_heads, c.ssm_num_v_heads,
+            static_cast<std::uint32_t>(conv_elems), stream_);
+        batch.count = 0;
+        return ok && Check(hipGetLastError(), "state rollback", error_msg);
+      };
+      for (std::size_t il = 0; il < session.linear_.size(); ++il) {
+        auto& l = session.linear_[il];
+        if (l.state == nullptr)
+          continue;
+        batch.state[batch.count] = l.state;
+        batch.base_row[batch.count] = l.state_snapshots.rows[0];
+        batch.updates[batch.count] = wide_gdn_updates_[il];
+        batch.conv[batch.count] = l.conv_state;
+        batch.conv_src[batch.count] =
+            wide_gdn_conv_tape_[il] + static_cast<std::size_t>(keep) * channels;
+        ++batch.count;
+        if (batch.count == GdnWideRestoreLayers::kMax && !flush())
+          return false;
+      }
+      if (!flush())
+        return false;
+      batched = true;
+    }
     if (chained) {
       if (start != nullptr || rows != nullptr ||
           session.chain_rows_ < n - keep) {

@@ -1789,6 +1789,104 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   }
 }
 
+/// Single-pass wide speculative recurrence (2..64 rows): exact same delta rule
+/// as GdnKernel, reading `state` once, writing the post-row-0 state once to
+/// `state_row0`, writing compact update rows for t = 1..n-2 contiguously into
+/// `state_updates`, and writing the final `state` once.
+__global__ void GdnWideKernel(const float* conv_out, const float* qn,
+                              const float* kn, const float* alpha_beta,
+                              const float* a, const float* dt, float* state,
+                              float* raw, float* state_row0,
+                              float* state_updates, std::uint32_t n_tokens,
+                              std::uint32_t k_heads, std::uint32_t v_heads) {
+  constexpr std::uint32_t d = kGdnDim;
+  constexpr std::uint32_t slice = d / kGdnLanes;
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t kh = h % k_heads;
+  const std::uint32_t j =
+      blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
+  const std::uint32_t lane = threadIdx.x % kGdnLanes;
+  const std::uint32_t i0 = lane * slice;
+  const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
+  const std::size_t update_stride =
+      std::size_t{k_heads} * d + v_heads * (d + 2);
+  const float a_h = a[h];
+  const float dt_h = dt[h];
+  const std::size_t state_off = static_cast<std::size_t>(h) * d * d + j * d + i0;
+  float* S = state + state_off;
+  float row[slice];
+#pragma unroll
+  for (std::uint32_t i = 0; i < slice; ++i) {
+    row[i] = S[i];
+  }
+  const float q_scale = rsqrtf(static_cast<float>(d));
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    const float* q = qn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
+    const float* k = kn + (static_cast<std::size_t>(t) * k_heads + kh) * d + i0;
+    const float vv = conv_out[static_cast<std::size_t>(t) * channels +
+                              2 * k_heads * d + h * d + j];
+    const float alpha = alpha_beta[t * 2 * v_heads + h];
+    const float beta = alpha_beta[t * 2 * v_heads + v_heads + h];
+    const float decay = __expf(a_h * SoftplusF(alpha + dt_h));
+    const float b = SigmoidF(beta);
+    float kr[slice];
+    float u = 0.0f;
+    const float last = row[slice - 1];
+#pragma unroll
+    for (std::uint32_t i = 0; i < slice; ++i) {
+      kr[i] = k[i];
+      row[i] *= decay;
+      u += row[i] * kr[i];
+    }
+#pragma unroll
+    for (unsigned off = kGdnLanes / 2; off > 0; off >>= 1) {
+      u += XorLane(u, off);
+    }
+    const float error = vv - u;
+    float acc = 0.0f;
+#pragma unroll
+    for (std::uint32_t i = 0; i < slice; ++i) {
+      const float correction = __fmul_rn(error, kr[i]);
+      row[i] = i + 1 == slice ? GdnLastUpdate(last, decay, error, kr[i], b)
+                              : __fmaf_rn(b, correction, row[i]);
+      acc += row[i] * q[i];
+    }
+#pragma unroll
+    for (unsigned off = kGdnLanes / 2; off > 0; off >>= 1) {
+      acc += XorLane(acc, off);
+    }
+    if (lane == 0) {
+      raw[static_cast<std::size_t>(t) * v_heads * d + h * d + j] =
+          acc * q_scale;
+    }
+    if (t + 1 < n_tokens) {
+      if (t == 0) {
+        float* snap = state_row0 + state_off;
+#pragma unroll
+        for (std::uint32_t i = 0; i < slice; ++i)
+          __builtin_nontemporal_store(row[i], snap + i);
+      } else {
+        float* snap = state_updates + std::size_t{t - 1} * update_stride;
+        if (j == 0 && h < k_heads) {
+#pragma unroll
+          for (std::uint32_t i = 0; i < slice; ++i)
+            snap[h * d + i0 + i] = kr[i];
+        }
+        if (lane == 0) {
+          if (j == 0) {
+            snap[k_heads * d + h] = decay;
+            snap[k_heads * d + v_heads + h] = b;
+          }
+          snap[k_heads * d + 2 * v_heads + h * d + j] = error;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (std::uint32_t i = 0; i < slice; ++i)
+    __builtin_nontemporal_store(row[i], S + i);
+}
+
 /// RestoreGdnStateKernel's arithmetic for the four consecutive state
 /// elements from `i` (a multiple of four); the loads and stores are 16 bytes.
 __device__ __forceinline__ void RestoreGdnState4(
@@ -1834,6 +1932,56 @@ __global__ void RestoreGdnLayersKernel(GdnRestoreLayers layers,
   if (i < state4) {
     RestoreGdnState4(layers.state[l], layers.rows[l], keep, k_heads, v_heads,
                      i * 4);
+    return;
+  }
+  const std::size_t c = i - state4;
+  if (c < conv_elems / 4) {
+    reinterpret_cast<float4*>(layers.conv[l])[c] =
+        reinterpret_cast<const float4*>(layers.conv_src[l])[c];
+  }
+}
+
+/// Restores every linear layer from a single-pass wide verification: replays
+/// `keep - 1` contiguous update rows onto `base_row` and copies the 3-row
+/// convolution history slice from the tape.
+__global__ void RestoreWideGdnLayersKernel(GdnWideRestoreLayers layers,
+                                           std::uint32_t keep,
+                                           std::uint32_t k_heads,
+                                           std::uint32_t v_heads,
+                                           std::uint32_t conv_elems) {
+  constexpr std::uint32_t d = kGdnDim;
+  const std::size_t state4 = std::size_t{v_heads} * d * d / 4;
+  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const std::uint32_t l = blockIdx.y;
+  if (i < state4) {
+    const std::size_t idx = i * 4;
+    const auto h = idx / (d * d);
+    const auto j = (idx / d) % d;
+    const auto k0 = idx % d;
+    const float4 base =
+        *reinterpret_cast<const float4*>(layers.base_row[l] + idx);
+    float value[4] = {base.x, base.y, base.z, base.w};
+    const std::size_t row_floats =
+        std::size_t{k_heads} * d + v_heads * (d + 2);
+    for (std::uint32_t t = 1; t < keep; ++t) {
+      const float* update = layers.updates[l] + std::size_t{t - 1} * row_floats;
+      const float decay = update[k_heads * d + h];
+      const float beta = update[k_heads * d + v_heads + h];
+      const float error = update[k_heads * d + 2 * v_heads + h * d + j];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const auto k = k0 + e;
+        const float key = update[(h % k_heads) * d + k];
+        const float correction = __fmul_rn(error, key);
+        value[e] = (k + 1) % (d / kGdnLanes) == 0
+                       ? GdnLastUpdate(value[e], decay, error, key, beta)
+                       : __fmaf_rn(beta, correction, __fmul_rn(value[e], decay));
+      }
+    }
+    using Native4 = float __attribute__((ext_vector_type(4)));
+    __builtin_nontemporal_store(
+        Native4{value[0], value[1], value[2], value[3]},
+        reinterpret_cast<Native4*>(layers.state[l] + idx));
     return;
   }
   const std::size_t c = i - state4;
@@ -2522,6 +2670,44 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
 #pragma unroll
     for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j)
       conv_state[std::size_t{j} * channels + c] = window[j];
+  }
+}
+
+/// Single-pass 4-tap convolution for wide speculative verification (2..64
+/// tokens): slides the 3-tap window in registers across all tokens, updates
+/// `conv_state` once, and writes the contiguous tape [init_hist(3) ; qkv(0..n-2)]
+/// so rolling back to any `keep` reads the 3-row slice at `conv_tape + keep*C`.
+__global__ void SsmConv4WideKernel(const float* qkv, std::uint32_t qkv_stride,
+                                   const float* w, float* conv_state,
+                                   float* out, float* conv_tape,
+                                   std::uint32_t n_tokens,
+                                   std::uint32_t channels) {
+  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const float4 taps = *reinterpret_cast<const float4*>(w + c * kSsmConvTaps);
+  float window[kSsmConvTaps - 1];
+#pragma unroll
+  for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j) {
+    window[j] = conv_state[std::size_t{j} * channels + c];
+    conv_tape[std::size_t{j} * channels + c] = window[j];
+  }
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    const float v = qkv[static_cast<std::size_t>(t) * qkv_stride + c];
+    out[static_cast<std::size_t>(t) * channels + c] =
+        SsmConv4Value(taps, window[0], window[1], window[2], v);
+    if (t + 1 < n_tokens) {
+      conv_tape[static_cast<std::size_t>(kSsmConvTaps - 1 + t) * channels + c] =
+          v;
+    }
+    window[0] = window[1];
+    window[1] = window[2];
+    window[2] = v;
+  }
+#pragma unroll
+  for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j) {
+    conv_state[std::size_t{j} * channels + c] = window[j];
   }
 }
 
@@ -9799,6 +9985,31 @@ bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
   return true;
 }
 
+bool RestoreWideGdnLayers(const GdnWideRestoreLayers& layers,
+                          std::uint32_t keep, std::uint32_t k_heads,
+                          std::uint32_t v_heads, std::uint32_t conv_elems,
+                          hipStream_t stream) {
+  if (layers.count == 0)
+    return true;
+  if (conv_elems % 4 != 0 || layers.count > GdnWideRestoreLayers::kMax)
+    return false;
+  for (int l = 0; l < layers.count; ++l) {
+    for (const void* p : {static_cast<const void*>(layers.state[l]),
+                          static_cast<const void*>(layers.base_row[l]),
+                          static_cast<const void*>(layers.conv[l]),
+                          static_cast<const void*>(layers.conv_src[l])}) {
+      if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0)
+        return false;
+    }
+  }
+  const std::size_t items =
+      std::size_t{v_heads} * kGdnDim * kGdnDim / 4 + conv_elems / 4;
+  RestoreWideGdnLayersKernel<<<dim3((items + 255) / 256, layers.count), 256, 0,
+                               stream>>>(layers, keep, k_heads, v_heads,
+                                         conv_elems);
+  return hipGetLastError() == hipSuccess;
+}
+
 void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
                    float* destination, std::uint32_t tokens,
                    std::uint32_t channels, std::uint32_t history_rows,
@@ -10020,6 +10231,41 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                      dim3(kThreads), 0, stream, nullptr, nullptr, z_stride,
                      norm_w, nullptr, nullptr, nullptr, max_tokens * v_heads,
                      v_heads, eps, items, active, nullptr);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool GatedDeltaNetWide(const float* qkv, std::uint32_t qkv_stride,
+                       const float* z, std::uint32_t z_stride,
+                       const float* alpha_beta, const float* conv_w,
+                       const float* a, const float* dt, const float* norm_w,
+                       float* conv_state, float* conv_scratch, float* qn,
+                       float* kn, float* raw, float* state, float* out,
+                       float* state_row0, float* state_updates,
+                       float* conv_tape, std::uint32_t n_tokens,
+                       std::uint32_t k_heads, std::uint32_t v_heads, float eps,
+                       hipStream_t stream) {
+  if (n_tokens < 2 || state_row0 == nullptr || conv_tape == nullptr ||
+      (n_tokens > 2 && state_updates == nullptr)) {
+    return false;
+  }
+  const std::uint32_t channels = (2 * k_heads + v_heads) * kGdnDim;
+  constexpr unsigned waves = kThreads / 32;
+  hipLaunchKernelGGL(SsmConv4WideKernel, dim3(Blocks(channels)), dim3(kThreads),
+                     0, stream, qkv, qkv_stride, conv_w, conv_state,
+                     conv_scratch, conv_tape, n_tokens, channels);
+  hipLaunchKernelGGL(GdnPrepKernel<false>,
+                     dim3((n_tokens * k_heads + waves - 1) / waves),
+                     dim3(kThreads), 0, stream, conv_scratch, qn, kn,
+                     n_tokens * k_heads, k_heads, channels, eps, nullptr, 0);
+  hipLaunchKernelGGL(GdnWideKernel, dim3(v_heads, kGdnDim / kGdnRowsPerBlock),
+                     dim3(kGdnRowsPerBlock * kGdnLanes), 0, stream,
+                     conv_scratch, qn, kn, alpha_beta, a, dt, state, raw,
+                     state_row0, state_updates, n_tokens, k_heads, v_heads);
+  hipLaunchKernelGGL(GdnEpilogueKernel<false>,
+                     dim3((n_tokens * v_heads + waves - 1) / waves),
+                     dim3(kThreads), 0, stream, raw, z, z_stride, norm_w, out,
+                     nullptr, nullptr, n_tokens * v_heads, v_heads, eps,
+                     nullptr, 0, nullptr, 0);
   return hipGetLastError() == hipSuccess;
 }
 

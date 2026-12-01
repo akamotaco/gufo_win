@@ -1168,15 +1168,21 @@ private:
     float* ple_start{nullptr};
   };
   mutable std::vector<WideSegment> wide_segments_;
+  mutable std::vector<float*> wide_gdn_updates_;
+  mutable std::vector<float*> wide_gdn_conv_tape_;
   mutable std::vector<float*> wide_allocations_;
   mutable Session::Control* wide_controls_{nullptr};
   /// Rows of the pending wide verification, or 0.
   mutable std::uint32_t wide_rows_{0};
+  /// Pending wide verification ran single-pass GDN (state_row0 + updates + conv tape).
+  mutable bool wide_gdn_single_{false};
   std::uint32_t copy_rows_cap_{kWideRows};
   /// Compact sampled candidates of a wide verification's rows.
   mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
+  bool EnsureWideGdn(std::string* error) const;
   [[nodiscard]] std::size_t WideSegmentFloats() const;
+  [[nodiscard]] std::size_t WideGdnFloats() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         std::string* error) const;
   mutable const float* selected_logits_{nullptr};
