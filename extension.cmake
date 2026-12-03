@@ -49,10 +49,10 @@ if(TARGET gufo_qwen38_flash_next_exl3_hip)
   target_compile_definitions(gufo_qwen38_flash_next_exl3_hip PRIVATE
     ENGINE_ENABLE_HIP=1)
   target_compile_options(gufo_qwen38_flash_next_exl3_hip PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3>
-    $<$<COMPILE_LANGUAGE:HIP>:-ffast-math>
-    $<$<COMPILE_LANGUAGE:HIP>:-fno-finite-math-only>
+    $<$<COMPILE_LANGUAGE:CXX>:${GUFO_CLANG_OPTION}-O2>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-ffast-math>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-fno-finite-math-only>
     $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>
   )
 endif()
@@ -121,9 +121,9 @@ if(TARGET qwen38_flash_next_exl3_ops_test)
       tests/exl3_swiglu.hip.cpp
   )
   target_compile_options(qwen38_flash_next_exl3_ops_test PRIVATE
-    $<$<COMPILE_LANGUAGE:HIP>:-O3>
-    $<$<COMPILE_LANGUAGE:HIP>:-ffast-math>
-    $<$<COMPILE_LANGUAGE:HIP>:-fno-finite-math-only>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-ffast-math>
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-fno-finite-math-only>
     $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>
   )
   add_test(NAME qwen38_flash_next_exl3.ops

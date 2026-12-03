@@ -9,7 +9,8 @@
     "qwen38_flash_next"
   ],
   "platforms": [
-    "linux"
+    "linux",
+    "windows"
   ],
   "providers": [
     {
