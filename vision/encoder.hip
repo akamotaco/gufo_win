@@ -1,7 +1,6 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
-#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -10,7 +9,9 @@
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -584,25 +585,12 @@ std::shared_ptr<Encoder> Encoder::Open(const std::filesystem::path& target,
 
 const std::string& Encoder::identity() const {
   std::call_once(impl_->identity_once, [&] {
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(
-        EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!hash || EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr) != 1)
-      throw std::runtime_error("cannot initialize vision fingerprint");
+    crypto::Sha256Hasher hash;
     for (const auto& region : impl_->reader->GetMappedRegions()) {
-      if (EVP_DigestUpdate(hash.get(), region.data, region.size) != 1)
-        throw std::runtime_error("cannot hash vision projector");
+      hash.Update(std::span<const std::uint8_t>(
+          reinterpret_cast<const std::uint8_t*>(region.data), region.size));
     }
-    std::array<unsigned char, 32> digest{};
-    unsigned length = 0;
-    if (EVP_DigestFinal_ex(hash.get(), digest.data(), &length) != 1 ||
-        length != digest.size())
-      throw std::runtime_error("cannot finish vision fingerprint");
-    constexpr std::string_view hex = "0123456789abcdef";
-    impl_->identity.reserve(digest.size() * 2);
-    for (const auto byte : digest) {
-      impl_->identity.push_back(hex[byte >> 4]);
-      impl_->identity.push_back(hex[byte & 15]);
-    }
+    impl_->identity = hash.FinishHex();
   });
   return impl_->identity;
 }
