@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/platform/fs.hpp"
+#include "src/platform/os/fs.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/weight_source.hpp"
