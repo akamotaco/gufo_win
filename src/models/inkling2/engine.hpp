@@ -29,7 +29,7 @@ class StateAccount;
 }  // namespace gufo::mem
 
 #include "src/models/inkling2/config.hpp"
-#include "src/models/inkling2/dspark.hpp"
+#include "src/models/inkling2/drafter.hpp"
 #include "src/models/inkling2/weights.hpp"
 
 namespace gufo::models::inkling2 {
@@ -136,7 +136,7 @@ private:
   std::size_t pos_ = 0;
   std::size_t verify_rows_ = 0;  // rows of an uncommitted verification
   std::size_t verify_row0_ = 0;  // its first row in the verification step
-  Drafter::State draft_;         // DSpark context (Engine::AttachDrafter)
+  Drafter::State draft_;         // drafter context (Engine::AttachDrafter)
   std::size_t bytes_ = 0;
   mutable std::vector<float> logits_;
   // The logits of the last token on the device (Engine::Step and
@@ -174,12 +174,20 @@ public:
   [[nodiscard]] std::size_t session_bytes() const;
   /// The part of session_bytes() in demand-mapped regions (0 without them).
   [[nodiscard]] std::size_t demand_mapped_bytes() const;
-  /// Tokens of one prefill pass. A pass costs about 115 ms however few tokens
-  /// it carries (every routed expert is dequantised once per visit), so wider
-  /// passes are faster per token; the activations and every session's window
-  /// rings grow with it. Prefill is bit-identical for any split.
-  static constexpr std::uint32_t kUbatch = 4096;
+  /// Most tokens of one prefill pass. A pass costs about 115 ms however few
+  /// tokens it carries (every routed expert is dequantised once per visit), so
+  /// wider passes are faster per token; the activations and every session's
+  /// window rings grow with it. Prefill is bit-identical for any split.
+  static constexpr std::uint32_t kUbatch = 6144;
+  /// Tokens of a pass that is not the last: a remainder of up to kUbatch
+  /// tokens runs as one pass instead of a full pass plus a short one.
+  static constexpr std::uint32_t kPassStride = 4096;
   [[nodiscard]] std::uint32_t ubatch() const { return ubatch_; }
+  /// Tokens of the next pass when `remaining` tokens are left to prefill.
+  [[nodiscard]] std::size_t NextPass(std::size_t remaining) const {
+    return remaining <= ubatch_ ? remaining
+                                : std::min<std::size_t>(kPassStride, ubatch_);
+  }
   [[nodiscard]] std::uint32_t max_context() const { return max_context_; }
   /// Rows of one sliding-window ring (window + ubatch; the window of a
   /// DFlash2 drafter's layers, 2048, when one is attached, else 1024); the
@@ -327,7 +335,7 @@ public:
                          std::span<const std::size_t> keeps,
                          std::span<const std::span<const float>> logits);
 
-  /// DSpark drafting. AttachDrafter loads the draft GGUF; call it before the
+  /// DFlash2 drafting. AttachDrafter loads the draft GGUF; call it before the
   /// first NewSession (sessions then also hold the draft context, which every
   /// Forward, DecodeBatch and CommitVerify extends). DraftReady: whether
   /// Propose can run at the session position; Propose writes up to `n`

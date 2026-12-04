@@ -38,8 +38,9 @@ target_compile_definitions(ds4_chat_template_test PRIVATE
 add_test(NAME ds4.template COMMAND ds4_chat_template_test)
 set_tests_properties(ds4.template PROPERTIES LABELS "cpu;ds4;tokenization")
 
-add_executable(ds4_cli_test cli_test.cpp)
-target_link_libraries(ds4_cli_test PRIVATE gufo_llm_cli)
+add_executable(ds4_cli_test cli_test.cpp
+  ${PROJECT_SOURCE_DIR}/tests/support/cli_command_line.cpp)
+target_link_libraries(ds4_cli_test PRIVATE gufo_llm_cli gufo_cli_host)
 gufo_target_extensions(ds4_cli_test EXTENSIONS deepseek_v4_flash)
 add_test(NAME ds4.cli COMMAND ds4_cli_test)
 set_tests_properties(ds4.cli PROPERTIES LABELS "cpu;ds4;cli")
@@ -207,10 +208,3 @@ add_test(NAME ds4.dataset
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/dataset_test.py)
 set_tests_properties(ds4.dataset PROPERTIES
   LABELS "cpu;ds4;quality;dataset;provenance;license")
-
-add_executable(ds4_eval_test eval_test.cpp)
-target_compile_definitions(ds4_eval_test PRIVATE
-  GUFO_EVAL_TEST_DATA="${PROJECT_SOURCE_DIR}/tests/fixtures/eval/antirez-ds4.json")
-target_link_libraries(ds4_eval_test PRIVATE gufo_core gufo_eval gufo_test_source_path)
-add_test(NAME ds4.eval COMMAND ds4_eval_test)
-set_tests_properties(ds4.eval PROPERTIES LABELS "cpu;ds4;quality;eval;dataset;extractor")

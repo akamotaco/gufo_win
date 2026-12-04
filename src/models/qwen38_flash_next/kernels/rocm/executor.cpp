@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "qfn_mmq.h"
+#include "src/models/qwen38_flash_next/kernels/rocm/dflash2.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
@@ -808,6 +809,8 @@ std::size_t Executor::CheckpointSlotBytes(const Session& session) const {
           std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;
   if (c.ple_layer >= 0)
     floats += std::size_t{c.PleConvHistory()} * c.HcDim();
+  if (dflash2())  // the drafter's window (PrefillCheckpoint::dflash_window)
+    floats += std::size_t{kDflashPrefillRows} * c.hidden_size / 2;
   return floats * sizeof(float);
 }
 
@@ -919,8 +922,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
     view.ple_history_ = storage;
     storage += std::size_t{c.PleConvHistory()} * c.HcDim();
   }
-  if (source.mtp_enabled_)
+  if (source.mtp_enabled_) {
     view.mtp_.target_hidden = storage;
+    storage += std::size_t{options_.max_speculative} * c.HcDim();
+  }
+  if (dflash2())
+    checkpoint->dflash_window = storage;
   return checkpoint;
 }
 
@@ -1013,6 +1020,8 @@ Executor::~Executor() {
   for (float* p : wide_allocations_)
     (void)hipFree(p);
   (void)hipFree(verification_penalties_);
+  (void)hipFree(dflash_small_);
+  (void)hipFree(dflash_wide_);
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
@@ -1032,6 +1041,8 @@ Executor::~Executor() {
     (void)hipStreamDestroy(side_stream_);
   if (prefetch_stream_ != nullptr)
     (void)hipStreamDestroy(prefetch_stream_);
+  if (beside_stream_ != nullptr)
+    (void)hipStreamDestroy(beside_stream_);
   if (stream_ != nullptr) {
     qfn_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
@@ -1070,9 +1081,19 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   // The first greedy verification otherwise resolves the shared argmax
   // module on the decode path. Preparation launches no trial kernels.
-  if (e->has_mtp() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
-                             "MTP argmax preparation", error_msg))
+  if (e->speculative() && !Check(gufo::hip::PrepareBatchedGPUArgmax(),
+                                 "MTP argmax preparation", error_msg))
     return nullptr;
+  if (e->dflash2()) {
+    const std::size_t row = std::size_t{d2::kFeat} * sizeof(_Float16);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_small_),
+                         kWideRows * row),
+               "DFlash2 features", error_msg) ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
+                         (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
+               "DFlash2 features", error_msg))
+      return nullptr;
+  }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
     return nullptr;
   }
@@ -1088,7 +1109,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
              "prefetch fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
-             "prefetch join event", error_msg)) {
+             "prefetch join event", error_msg) ||
+      !Check(hipStreamCreateWithFlags(&e->beside_stream_, hipStreamNonBlocking),
+             "parked session stream", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -1257,7 +1280,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
-  if (model.has_mtp()) {
+  if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
     s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
@@ -1646,9 +1669,10 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                                                  std::string* error_msg) const {
   std::unique_ptr<Session> s(new Session());
   s->owner_ = this;
-  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative;
-  if (s->mtp_enabled_ && !has_mtp()) {
-    AssignError(error_msg, "MTP session requires a loaded predictor");
+  s->mtp_enabled_ = mode == core::SessionMode::kSpeculative && has_mtp();
+  if (mode == core::SessionMode::kSpeculative && !speculative()) {
+    AssignError(error_msg,
+                "speculative session requires a loaded MTP or DFlash2 drafter");
     return nullptr;
   }
   const Config& c = config();
@@ -4322,6 +4346,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       hipGraph_t captured = nullptr;
       // Frozen peer sessions can copy snapshots on independent nonblocking
       // streams while the scheduler records this session's decode graph.
+      // They must not touch these streams: an operation on a stream joined
+      // to the capture fails the capture as "unjoined work" and leaves both
+      // streams capturing, failing every later pass.
       if (!Check(
               hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal),
               "graph capture", error_msg)) {
@@ -4469,17 +4496,28 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   if (speculative && !EnsureRollback(session, n - 1, error_msg))
     return false;
-  // Failed eager/captured work can still be reading pinned inputs. Drain it
-  // before another request reuses those buffers; successful forwards already
-  // synchronize below and need no additional wait.
+  // Failed eager/captured work can still be reading pinned inputs, and the
+  // n-gram reader can still be writing pinned rows. Drain both before another
+  // request reuses those buffers, and drop the pass's deferred residual, MoE
+  // and Q8 state so the next pass does not consume it. Successful forwards
+  // already synchronize below and need no additional wait.
   struct PinnedInputGuard {
+    const Executor* executor;
     hipStream_t stream;
     bool completed{false};
     ~PinnedInputGuard() {
-      if (!completed)
+      if (!completed) {
+        if (executor->ple_pending_)
+          (void)executor->WaitPle(nullptr);
         (void)hipStreamSynchronize(stream);
+        // The next forward must not reuse this pass's deferred scratch.
+        executor->defer_residual_ = false;
+        executor->res_deferred_ = false;
+        executor->moe_pending_ = false;
+        executor->DropReadyQ8();
+      }
     }
-  } pinned_inputs{stream_};
+  } pinned_inputs{this, stream_};
   // Start the disk rows before protecting checkpoint rows, which can commit
   // device pages: layer 0 alone cannot hide the whole read.
   if (session.continuation_hooks_) {
@@ -4783,6 +4821,55 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   return true;
 }
 
+void Executor::CaptureDflash(
+    std::uint32_t il, const float* res, std::uint32_t n, bool wide,
+    std::span<PrefillCheckpoint* const> checkpoints) const {
+  const auto& layers = options_.dflash2_layers;
+  const auto it = std::find(layers.begin(), layers.end(), il);
+  if (it == layers.end() || n == 0)
+    return;
+  DflashFeatures f;
+  if (!wide) {
+    f = LastDflashFeatures(false);
+    f.ranges[0].rows = std::min(n, kWideRows);
+  } else {
+    // windows ending at each checkpoint and at the pass end, merged
+    f.data = dflash_wide_;
+    std::array<std::pair<std::uint32_t, std::uint32_t>, kMaxPassCheckpoints + 1>
+        w{};
+    std::size_t nw = 0;
+    for (const auto* c : checkpoints)
+      if (nw < kMaxPassCheckpoints && c->tokens <= n)
+        w[nw++] = {c->tokens > kDflashPrefillRows
+                       ? c->tokens - kDflashPrefillRows
+                       : 0U,
+                   c->tokens};
+    w[nw++] = {n > kDflashPrefillRows ? n - kDflashPrefillRows : 0U, n};
+    std::sort(w.begin(), w.begin() + nw);
+    std::uint32_t row = 0;
+    for (std::size_t i = 0; i < nw; ++i) {
+      auto [lo, hi] = w[i];
+      if (f.count &&
+          lo < f.ranges[f.count - 1].first + f.ranges[f.count - 1].rows) {
+        auto& last = f.ranges[f.count - 1];
+        const auto end = std::max(last.first + last.rows, hi);
+        row += end - (last.first + last.rows);
+        last.rows = end - last.first;
+        continue;
+      }
+      f.ranges[f.count++] = {lo, hi - lo, row};
+      row += hi - lo;
+    }
+  }
+  for (std::uint32_t i = 0; i < f.count; ++i)
+    d2::HcMean(stream_, res, static_cast<int>(f.ranges[i].first),
+               static_cast<int>(f.ranges[i].rows),
+               (wide ? dflash_wide_ : dflash_small_) +
+                   std::size_t{f.ranges[i].row} * d2::kFeat,
+               d2::kFeat, static_cast<int>(it - layers.begin()));
+  dflash_last_[wide ? 1 : 0] = f;
+}
+
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t n_logits, bool download_logits,
                            bool speculative, bool sparse,
@@ -4837,6 +4924,10 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     mix_next_ = nullptr;
     if (!mixed_ok)
       return false;
+    // The mixer settled the residual (a decode pass's last combine runs in
+    // it): the drafter's features of this layer's input.
+    if (dflash2())
+      CaptureDflash(il, s_.res, n, prefill_phase, checkpoints);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
@@ -5027,6 +5118,16 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
 
 bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
                               bool chain) const {
+  return MaterializeGdnOn(session, error_msg, chain, stream_);
+}
+
+bool Executor::MaterializeGdnBeside(const Session& session,
+                                    std::string* error_msg) const {
+  return MaterializeGdnOn(session, error_msg, true, beside_stream_);
+}
+
+bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
+                                bool chain, hipStream_t stream) const {
   const Config& c = config();
   if (chain && (session.chain_rows_ != 0 || session.gdn_conv_pending_ != 0)) {
     GdnChainLayers layers;
@@ -5041,7 +5142,7 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
       layers.ring[layers.count++] = l.ring;
     }
     ApplyGdnChains(layers, session.chain_start_, session.chain_rows_,
-                   c.ssm_num_k_heads, c.ssm_num_v_heads, stream_);
+                   c.ssm_num_k_heads, c.ssm_num_v_heads, stream);
     session.chain_start_ =
         (session.chain_start_ + session.chain_rows_) % kGdnChainSlots;
     session.chain_rows_ = 0;
@@ -5052,13 +5153,13 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
         if (l.state != nullptr &&
             !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[conv - 1],
                                   conv_elems * sizeof(float),
-                                  hipMemcpyDeviceToDevice, stream_),
+                                  hipMemcpyDeviceToDevice, stream),
                    "conv rollback", error_msg))
           return false;
       }
     }
     if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||
-        !Check(hipStreamSynchronize(stream_), "recurrent chain", error_msg))
+        !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))
       return false;
   }
   const std::uint32_t keep = session.gdn_pending_.exchange(0);
@@ -5083,22 +5184,22 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
   const bool batched =
       fits &&
       RestoreGdnLayers(batch, keep, c.ssm_num_k_heads, c.ssm_num_v_heads,
-                       static_cast<std::uint32_t>(conv_elems), stream_);
+                       static_cast<std::uint32_t>(conv_elems), stream);
   for (std::size_t il = 0; il < session.linear_.size() && !batched; ++il) {
     const auto& l = session.linear_[il];
     if (l.state == nullptr)
       continue;
     RestoreGdnState(l.state, l.state_snapshots, keep, c.ssm_num_k_heads,
-                    c.ssm_num_v_heads, stream_);
+                    c.ssm_num_v_heads, stream);
     if (!Check(hipGetLastError(), "state rollback", error_msg) ||
         !Check(hipMemcpyAsync(l.conv_state, l.conv_snapshots.rows[keep - 1],
                               conv_elems * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
+                              hipMemcpyDeviceToDevice, stream),
                "conv rollback", error_msg))
       return false;
   }
   return Check(hipGetLastError(), "state rollback", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "state rollback", error_msg);
+         Check(hipStreamSynchronize(stream), "state rollback", error_msg);
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/transfer_pool.hpp>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -117,8 +118,20 @@ struct Checkpoint {
     }                                                                        \
   } while (0)
 
-Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
-  NullStream st;
+// A stream for one adapter call: a lease of `pool`, like the serving
+// cache's, else a stream the adapter does not know.
+struct CallStream {
+  NullStream null;
+  std::unique_ptr<gufo::hip::TransferStream> lease;
+  explicit CallStream(gufo::hip::TransferPool* pool) {
+    if (pool != nullptr)
+      lease = pool->TryAcquire();
+  }
+  gc::Stream& get() { return lease ? static_cast<gc::Stream&>(*lease) : null; }
+};
+
+Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot,
+                   gufo::hip::TransferPool* pool = nullptr) {
   Checkpoint cp;
   cp.positions = a.Positions(slot);
   const auto comps = a.Components();
@@ -133,9 +146,10 @@ Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
       // metadata
       for (std::size_t off = 0; off < d.state_bytes; off += 4096) {
         const auto n = std::min<std::size_t>(4096, d.state_bytes - off);
+        CallStream st(pool);
         auto c = a.CapturePrivatePiece(
             slot, d.id, off, std::span<std::byte>(cp.data[i]).subspan(off, n),
-            st);
+            st.get());
         REQUIRE(c.Wait() == gc::TransferResult::kSucceeded,
                 "private capture %zu", i);
       }
@@ -144,11 +158,12 @@ Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
       // in 256-row chunks, like the cache
       for (gc::Rows r = lo; r < hi; r += 256) {
         const auto e = std::min<gc::Rows>(r + 256, hi);
+        CallStream st(pool);
         auto c = a.CopyRowsOut(
             slot, d.id, r, e,
             std::span<std::byte>(cp.data[i])
                 .subspan((r - lo) * d.row_bytes, (e - r) * d.row_bytes),
-            st);
+            st.get());
         REQUIRE(c.Wait() == gc::TransferResult::kSucceeded, "rows capture %zu",
                 i);
       }
@@ -157,9 +172,8 @@ Checkpoint Capture(i2::Inkling2CacheAdapter& a, gc::Slot& slot) {
   return cp;
 }
 
-void Restore(i2::Inkling2CacheAdapter& a, gc::Slot& slot,
-             const Checkpoint& cp) {
-  NullStream st;
+void Restore(i2::Inkling2CacheAdapter& a, gc::Slot& slot, const Checkpoint& cp,
+             gufo::hip::TransferPool* pool = nullptr) {
   a.BeginRestore(slot, cp.positions);
   const auto comps = a.Components();
   for (std::size_t i = 0; i < comps.size(); ++i) {
@@ -169,20 +183,22 @@ void Restore(i2::Inkling2CacheAdapter& a, gc::Slot& slot,
     if (d.kind == gc::ComponentKind::kPrivateState) {
       for (std::size_t off = 0; off < d.state_bytes; off += 4096) {
         const auto n = std::min<std::size_t>(4096, d.state_bytes - off);
+        CallStream st(pool);
         auto c = a.LoadPrivatePiece(
             slot, d.id, off,
-            std::span<const std::byte>(cp.data[i]).subspan(off, n), st);
+            std::span<const std::byte>(cp.data[i]).subspan(off, n), st.get());
         REQUIRE(c.Wait() == gc::TransferResult::kSucceeded, "private load %zu",
                 i);
       }
     } else {
       for (gc::Rows r = lo; r < hi; r += 256) {
         const auto e = std::min<gc::Rows>(r + 256, hi);
+        CallStream st(pool);
         auto c = a.CopyRowsIn(
             slot, d.id, r, e,
             std::span<const std::byte>(cp.data[i])
                 .subspan((r - lo) * d.row_bytes, (e - r) * d.row_bytes),
-            st);
+            st.get());
         REQUIRE(c.Wait() == gc::TransferResult::kSucceeded, "rows load %zu", i);
       }
     }
@@ -234,7 +250,7 @@ int main(int argc, char** argv) {
   std::size_t n = 2 * i2::Engine::kUbatch + 600, tail = 48;
   std::size_t chunk_prompt = 1853;  // over 1K keys, under one ubatch
   bool chunks_only = false;
-  std::string dspark;  // drafter GGUF: its context is checkpointed too
+  std::string draft;  // drafter GGUF: its context is checkpointed too
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
     auto next = [&] {
@@ -252,13 +268,13 @@ int main(int argc, char** argv) {
       chunk_prompt = std::strtoull(next().c_str(), nullptr, 10);
     else if (k == "--chunks-only")
       chunks_only = true;
-    else if (k == "--dspark")
-      dspark = next();
+    else if (k == "--draft")
+      draft = next();
   }
   if (model.empty() || idsf.empty()) {
     std::fprintf(stderr,
                  "usage: inkling2_cache_test --model GGUF --ids ids.bin [--n "
-                 "N] [--tail T] [--chunk-prompt P] [--chunks-only] [--dspark "
+                 "N] [--tail T] [--chunk-prompt P] [--chunks-only] [--draft "
                  "DRAFT]\n");
     return 2;
   }
@@ -289,7 +305,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto V = engine->config().n_vocab_text;
-  if (!dspark.empty() && !engine->AttachDrafter(dspark, &err)) {
+  if (!draft.empty() && !engine->AttachDrafter(draft, &err)) {
     std::fprintf(stderr, "drafter: %s\n", err.c_str());
     return 1;
   }
@@ -466,6 +482,25 @@ int main(int argc, char** argv) {
                "the engine is deterministic, else within the noise floor)\n",
                tail);
 
+  {
+    // Through the serving cache's transfer leases (their streams; restores
+    // beside decode use the copy engine through the same overload): the same
+    // bytes come back and the continuation is unchanged.
+    gufo::hip::TransferPool pool(2);
+    auto slot_t = adapter.CreateSlot(guard);
+    Restore(adapter, *slot_t, cp, &pool);
+    auto& st = adapter.GetSession(*slot_t);
+    REQUIRE(st.position() == n && st.logits() == logits_at_n,
+            "a restore through transfer leases differs");
+    const auto again = Capture(adapter, *slot_t, &pool);
+    REQUIRE(again.positions == cp.positions && again.data == cp.data,
+            "a capture through transfer leases differs from the default one");
+    REQUIRE(Same(Run(eng, st, more), ref),
+            "logits after a transfer-lease restore differ");
+    std::fprintf(stderr,
+                 "PASS transfer leases: restore and capture identical\n");
+  }
+
   // restore into a slot that already holds another sequence (the cache reuses
   // slots)
   {
@@ -578,7 +613,7 @@ int main(int argc, char** argv) {
   // writes more rows than the SWA ring holds, so it wraps)
   // capturing interior and ubatch-end boundaries in place, the last one after
   // the wrap. Restoring each checkpoint must yield bit-identical logits,
-  // continuations, and (with --dspark) draft proposals to stopping prefill at
+  // continuations, and (with --draft) draft proposals to stopping prefill at
   // that boundary.
   const std::size_t kInPassLen = 2 * U + 600;
   if (n < kInPassLen) {
@@ -660,7 +695,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "PASS in-pass checkpoints: %zu boundaries (interior + "
                  "ubatch-end, SWA wrap%s) identical\n",
-                 bounds.size(), eng.has_drafter() ? " + DSpark" : "");
+                 bounds.size(), eng.has_drafter() ? " + drafter" : "");
   }
   (void)V;
   std::fprintf(stderr, "worst compared max |dlogit| %.3e (noise %.3e)\n",

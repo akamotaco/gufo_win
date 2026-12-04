@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -200,10 +201,10 @@ template<class Visit>
 void Dependencies(const DiskManifest& manifest, Visit visit) {
   for (const auto& component : manifest.components) {
     for (const auto& payload : component.chunks)
-      visit(false, payload.file);
+      visit(false, payload.file, payload.bytes);
     for (const auto& payload : {component.tail, component.private_state})
       if (payload)
-        visit(true, payload->file);
+        visit(true, payload->file, payload->bytes);
   }
 }
 // The store's availability record is private; this bounds its charge.
@@ -258,13 +259,25 @@ struct DiskCatalog::Impl {
     std::uint64_t published{};
     // MetadataBytes share: store terms and this record's admission.
     std::size_t footprint{};
+    // Payload bytes of the files this record references alone. Maintained
+    // by the bucket reference transitions in AddDependency and
+    // RemoveDependency; equal to UniqueBytes(manifest) for every record.
+    std::uint64_t unique_bytes{};
     // Where the checkpoint's tokens end in its digest's trie, and how many.
     TrieNode* node{};
     std::uint64_t tokens{};
+    // reused_at came from the restore this publication continued (LendReuse),
+    // not from reading this checkpoint.
+    bool lent{};
   };
   struct Bucket {
     ResourceCharge metadata;
     std::map<std::uint64_t, ResourceCharge> checkpoints;
+    // Payload bytes of the file, recorded with the first reference. The
+    // store's shared-geometry rule pins every reference's declared bytes
+    // across manifests, and recovery compares a declared size against the
+    // file, so the first value is true for every later sole owner.
+    std::uint64_t bytes{};
   };
   ResourceLedger* ledger;
   DiskStore* store;
@@ -345,7 +358,11 @@ struct DiskCatalog::Impl {
       throw std::overflow_error("disk LRU clock exhausted");
     return ++clock;
   }
-  void AddDependency(Key key, std::uint64_t id) {
+  // A new reference moves the file's unique bytes with the bucket's
+  // ownership: alone, the referencing record gains them; joining a sole
+  // owner takes them from it. The score feeds the eviction order, which
+  // otherwise re-derives UniqueBytes for every record on every ranking.
+  void AddDependency(Key key, std::uint64_t id, std::uint64_t payload_bytes) {
     auto bucket = reverse.find(key);
     if (bucket == reverse.end()) {
       auto admission =
@@ -374,6 +391,16 @@ struct DiskCatalog::Impl {
       throw;
     }
     metadata_bytes += kReferenceBytes;
+    auto& sole = bucket->second;
+    if (sole.checkpoints.size() == 1) {
+      sole.bytes = payload_bytes;
+      records.at(id).unique_bytes += payload_bytes;
+    } else if (sole.checkpoints.size() == 2) {
+      const auto first = sole.checkpoints.begin()->first;
+      const auto other =
+          first == id ? std::next(sole.checkpoints.begin())->first : first;
+      records.at(other).unique_bytes -= sole.bytes;
+    }
   }
   void RemoveDependency(Key key, std::uint64_t id) {
     auto bucket = reverse.find(key);
@@ -381,9 +408,15 @@ struct DiskCatalog::Impl {
       return;
     auto& references = bucket->second.checkpoints;
     if (auto it = references.find(id); it != references.end()) {
+      const auto was = references.size();
       auto charge = std::move(it->second);
       auto node = references.extract(it);
       metadata_bytes -= kReferenceBytes;
+      if (was == 1)
+        records.at(id).unique_bytes -= bucket->second.bytes;
+      else if (was == 2)
+        records.at(references.begin()->first).unique_bytes +=
+            bucket->second.bytes;
     }
     if (references.empty()) {
       auto charge = std::move(bucket->second.metadata);
@@ -402,6 +435,8 @@ struct DiskCatalog::Impl {
     const auto& y = b.description->Manifest();
     return x.input == y.input || x.lineage == y.lineage;
   }
+  // Full recomputation of a manifest's sole-owner bytes. Ranking reads the
+  // cached Record::unique_bytes; RecordsForTesting asserts the two agree.
   std::uint64_t UniqueBytes(const DiskManifest& manifest) const {
     std::uint64_t bytes = 0;
     const auto add = [&](bool priv, const DiskPayload& payload) {
@@ -417,6 +452,69 @@ struct DiskCatalog::Impl {
           add(true, *payload);
     }
     return bytes;
+  }
+  // A publication extending a restored checkpoint continues the conversation
+  // that restore resumed (#1599): a disk restore starts a new execution, so
+  // its frontier is never read before the conversation's next turn, while
+  // the restore point is. Without this, the conversation's newest checkpoint
+  // ranks as an unreused conversation and leaves before the covered restore
+  // point, and the next turn falls back to it. The record takes the reuse of
+  // its nearest tracked prefix, which expires when that restore's does. A
+  // record published before the restore takes nothing: Touch does not reach
+  // descendants, so a client that resumed at a prefix keeps no leaf it did
+  // not match. A prefix another conversation continues lends nothing: its
+  // restore may have resumed any branch, and a shared system prompt would
+  // otherwise lend every one-shot request the reuse of resumed
+  // conversations. Generated frontiers leaving the record's path are turns
+  // the client dropped, not other conversations.
+  void LendReuse(Record& record) const {
+    const auto& manifest = record.description->Manifest();
+    for (const auto* node = record.node->parent; node; node = node->parent) {
+      if (node->records.empty())
+        continue;
+      for (const auto& [id, other] : records) {
+        (void)id;
+        if (&other == &record || other.invalid ||
+            other.description->Manifest().purpose ==
+                CheckpointPurpose::kGenerated)
+          continue;
+        if (other.node == node)
+          continue;
+        // Walk up from the other record. Reaching the record's node first
+        // means it extends the record; reaching the prefix, or a node
+        // between the two, below its own node means it left the record's
+        // path there. Never reaching the prefix means it is not below it.
+        const auto on_path = [&](const TrieNode* at) {
+          for (const auto* path = record.node->parent; path != node;
+               path = path->parent)
+            if (path == at)
+              return true;
+          return false;
+        };
+        for (const auto* up = other.node; up; up = up->parent) {
+          if (up == record.node)
+            break;
+          if (up == node || on_path(up)) {
+            if (up != other.node)
+              return;
+            break;
+          }
+        }
+      }
+      for (const auto& [id, peer] : records) {
+        (void)id;
+        if (peer.node != node || peer.invalid || !peer.reused_at)
+          continue;
+        const auto& prefix = peer.description->Manifest();
+        if ((prefix.input == manifest.input ||
+             prefix.lineage == manifest.lineage) &&
+            (!record.reused_at || *record.reused_at < *peer.reused_at)) {
+          record.reused_at = peer.reused_at;
+          record.lent = true;
+        }
+      }
+      return;
+    }
   }
   std::array<std::uint64_t, 5> Order(const Record& record) const {
     const auto& manifest = record.description->Manifest();
@@ -473,14 +571,15 @@ struct DiskCatalog::Impl {
             shared    ? 2U
             : covered ? 0U
                       : 1U,
-            std::numeric_limits<std::uint64_t>::max() - UniqueBytes(manifest),
+            std::numeric_limits<std::uint64_t>::max() - record.unique_bytes,
             manifest.checkpoint.value};
   }
   void Erase(decltype(records)::iterator it) {
     const auto id = it->first;
-    Dependencies(it->second.description->Manifest(), [&](bool priv, auto file) {
-      RemoveDependency({priv, file}, id);
-    });
+    Dependencies(it->second.description->Manifest(),
+                 [&](bool priv, auto file, std::uint64_t) {
+                   RemoveDependency({priv, file}, id);
+                 });
     lru.erase({it->second.used, id});
     metadata_bytes -= it->second.footprint;
     if (it->second.node)
@@ -497,7 +596,7 @@ struct DiskCatalog::Impl {
                        std::span<const Token> tokens) const {
     const auto& manifest = description.Manifest();
     auto bytes = StoreBytes(manifest) + kRecordBytes;
-    Dependencies(manifest, [&](bool priv, auto file) {
+    Dependencies(manifest, [&](bool priv, auto file, std::uint64_t) {
       bytes += kReferenceBytes;
       if (!reverse.contains({priv, file}))
         bytes += kBucketBytes;
@@ -564,8 +663,8 @@ struct DiskCatalog::Impl {
       record->second.eviction_order.fill(UINT64_MAX);
       auto description = record->second.description;
       if (incoming && !record->second.invalid &&
-          !record->second.reused_at.has_value() && tier != 0 &&
-          clock - record->second.published <= 1 &&
+          (!record->second.reused_at.has_value() || record->second.lent) &&
+          tier != 0 && clock - record->second.published <= 1 &&
           description->Manifest().compatibility == incoming->compatibility &&
           record->second.tokens <= incoming->tokens.size() &&
           record->second.node &&
@@ -756,16 +855,16 @@ void DiskCatalog::Track(CheckpointId id, const DiskEvictionVisitor& retired) {
     }
     impl_->lru.emplace(std::make_pair(used, id.value), id.value);
     Dependencies(record->second.description->Manifest(),
-                 [&](bool priv, auto file) {
-                   impl_->AddDependency({priv, file}, id.value);
+                 [&](bool priv, auto file, std::uint64_t payload_bytes) {
+                   impl_->AddDependency({priv, file}, id.value, payload_bytes);
                  });
     record->second.metadata = admission.Convert();
     if (!impl_->loading) {
-      const auto bytes =
-          impl_->UniqueBytes(record->second.description->Manifest());
+      const auto bytes = record->second.unique_bytes;
       if (bytes > UINT64_MAX - impl_->admitted_bytes)
         throw std::overflow_error("disk admission clock exhausted");
       impl_->admitted_bytes += bytes;
+      impl_->LendReuse(record->second);
       // Every surviving record must carry the newest byte clock at flush;
       // otherwise retiring the newest admission could revive old reuse on
       // a clean restart.
@@ -823,6 +922,7 @@ void DiskCatalog::Touch(CheckpointId id) {
   node.key() = {used, id.value};
   it->second.used = used;
   it->second.reused_at = impl_->admitted_bytes;
+  it->second.lent = false;
   impl_->lru.insert(std::move(node));
   it->second.use_dirty = true;
 }
@@ -902,10 +1002,15 @@ std::vector<DiskCatalogRankForTesting> DiskCatalog::RankForTesting() {
 }
 std::vector<DiskCatalogRankForTesting> DiskCatalog::RecordsForTesting() const {
   std::vector<DiskCatalogRankForTesting> ranks;
-  for (const auto& [id, record] : impl_->records)
+  for (const auto& [id, record] : impl_->records) {
+    // Prototype invariant: the cached score equals the full recomputation.
+    const auto recomputed = impl_->UniqueBytes(record.description->Manifest());
+    assert(record.unique_bytes == recomputed &&
+           "cached unique bytes diverged from recomputation");
     ranks.push_back({id, record.used, record.published, record.reused_at,
                      record.invalid, record.branch, record.eviction_order,
-                     impl_->UniqueBytes(record.description->Manifest())});
+                     recomputed});
+  }
   return ranks;
 }
 std::uint64_t DiskCatalog::AdmittedBytesForTesting() const {

@@ -46,12 +46,13 @@ class PlanTest(unittest.TestCase):
         data = {**self.registry, 'disabled': {'deepseek4': 'reason'}}
         plan = devlab_plan.select(['src/models/deepseek_v4_flash/model.cpp', 'src/runtime/sampling/sampling.cpp'], data)
         self.assertEqual({item['id'] for item in plan['models']},
-                         {'flash-next-q4', 'qwen27-q4', 'inkling-2-mini'})
+                         {'flash-next-q4', 'qwen27-q4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
         self.assertNotIn('deepseek4', {group['profile'].split('/')[0] for group in plan['groups']})
         self.assertEqual([row['id'] for row in plan['disabled']], ['deepseek4'])
         self.assertTrue(plan['disabled'][0]['reason'])
         self.assertEqual(devlab_models.asset_keys(plan, data),
-                         ['dflash2', 'flash-next', 'inkling2', 'inkling2-dflash2', 'qwen27'])
+                         ['dflash2', 'flash-next', 'flash-next-dflash2', 'inkling2', 'inkling2-dflash2', 'qwen27',
+                          'qwen4-35b-a3b'])
         broken = {**self.registry, 'disabled': {'deepseek-typo': 'reason'}}
         with patch('devlab_models.json.loads', return_value=broken):
             with self.assertRaises(ValueError):
@@ -95,7 +96,7 @@ class PlanTest(unittest.TestCase):
         groups = {(group['profile'], group['configuration']): group['settings']
                   for group in self.plan('src/runtime/sampling/sampling.cpp')['groups']}
         self.assertEqual(groups[('deepseek4/dspark', 'cache-pressure')]['cache_ram_bytes'], 1 << 30)
-        self.assertEqual(groups[('flash-next-q4/mtp', 'cache-pressure')]['cache_ram_bytes'], 2 << 30)
+        self.assertEqual(groups[('flash-next-q4/dflash2', 'cache-pressure')]['cache_ram_bytes'], 2 << 30)
         self.assertNotIn('cache_ram_bytes', groups[('deepseek4/dspark', 'standard')])
         unknown = {**self.data, 'models': {**self.data['models'], 'deepseek4': {
             **self.data['models']['deepseek4'], 'settings': {'no-such-configuration': {}}}}}
@@ -117,7 +118,7 @@ class PlanTest(unittest.TestCase):
         for path in ('src/runtime/sampling/sampling.cpp', 'src/runtime/cache/cache.cpp',
                      'src/serving/text/text_model_runner.cpp'):
             with self.subTest(path=path):
-                self.assertEqual(self.models(path), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini'})
+                self.assertEqual(self.models(path), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
 
     def test_shared_qwen_covers_its_consumers(self):
         # DeepSeek has its own tokenizer and template, and no shared-Qwen profile.
@@ -151,15 +152,15 @@ class PlanTest(unittest.TestCase):
     def test_private_model_and_mixed_paths_preserve_both(self):
         private = 'src/models/deepseek_v4_flash/model.cpp'
         self.assertEqual(self.models(private), {'deepseek4'})
-        self.assertEqual(self.models(private, 'src/runtime/sampling/sampling.cpp'), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini'})
+        self.assertEqual(self.models(private, 'src/runtime/sampling/sampling.cpp'), {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
         self.assertEqual(self.models('src/models/qwen/hip/attention.hip'), {'qwen27-q4'})
         self.assertEqual(self.models('src/models/qwen38_flash_next/engine.cpp'), {'flash-next-q4'})
 
     def test_global_changes_cover_every_model_but_one_image_representative(self):
-        self.assertEqual(self.models('src/cli/serve/serve.cpp'),
-                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'} | NPU_MODELS |
+        self.assertEqual(self.models('src/cli/serve/serve_request.cpp'),
+                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'} | NPU_MODELS |
                          {'embedding-gemma2', 'qwen3-asr', 'qwen-image-turbo'})
-        self.assertIn('qwen-image', self.models('src/cli/serve/serve.cpp', tier='full'))
+        self.assertIn('qwen-image', self.models('src/cli/serve/serve_request.cpp', tier='full'))
         self.assertEqual(self.models('new-unclassified-file'), self.models('CMakeLists.txt'))
 
     def test_hosted_check_list_selects_no_model(self):
@@ -171,7 +172,7 @@ class PlanTest(unittest.TestCase):
         # Its CPU test sources need no model either; the code they test still selects.
         self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'tests/serving/api/http_server_test.cpp'), set())
         self.assertEqual(self.models('tests/serving/api/openai_chat_test.cpp', 'src/serving/api/openai_chat.cpp'),
-                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini'})
+                         {'flash-next-q4', 'qwen27-q4', 'deepseek4', 'inkling-2-mini', 'qwen4-35b-a3b-q4'})
         self.assertEqual(self.models('tests/serving/audio/audio_websocket_test.cpp'),
                          {'qwen3-asr', 'qwen3-asr-npu'} | {'qwen3-tts-base', 'qwen3-tts-custom', 'qwen3-tts-design', 'qwen3-tts-custom-npu'})
         self.assertEqual(self.models('tests/cli/unlisted_test.cpp'), self.models('CMakeLists.txt'))
@@ -820,14 +821,14 @@ class TimingTest(unittest.TestCase):
                 service_phases.number(value, 'duration_ms')
 
     def test_websocket_events_are_timed_from_their_send(self):
-        # ASR and TTS WebSocket rows (#1507): one cumulative phase per event.
+        # ASR and TTS WebSocket rows (#1507): cumulative milestones, not every event.
         delta = service_phases.ASR_DELTA
         events = [{'time': 9.0, 'sent': 'input_audio_buffer.commit'},
                   {'time': 10.0, 'type': 'input_audio_buffer.committed', 'event': {}},
                   {'time': 10.25, 'type': delta, 'event': {}}, {'time': 10.5, 'type': delta, 'event': {}},
                   {'time': 11.0, 'type': service_phases.ASR_COMPLETED, 'event': {}}]
         self.assertEqual(service_phases.websocket_metrics(events, 10.0),
-                         {'delta_1_ms': 250, 'delta_2_ms': 500, 'completed_ms': 1000})
+                         {'first_delta_ms': 250, 'completed_ms': 1000})
         events = [{'time': 1.0, 'sent': 'input.text'},
                   {'time': 1.5, 'type': 'audio.start', 'event': {'sentence_index': 0}},
                   {'time': 2.0, 'type': 'audio', 'bytes': 2}, {'time': 2.5, 'type': 'audio', 'bytes': 2},
@@ -837,27 +838,24 @@ class TimingTest(unittest.TestCase):
                   {'time': 4.5, 'type': 'audio.done', 'event': {'sentence_index': 1}},
                   {'time': 5.0, 'type': 'session.done', 'event': {'total_sentences': 2}}]
         self.assertEqual(service_phases.websocket_metrics(events, 1.0), {
-            'start_0_ms': 500, 'audio_0_1_ms': 1000, 'audio_0_2_ms': 1500, 'done_0_ms': 2000,
-            'start_1_ms': 2500, 'audio_1_1_ms': 3000, 'done_1_ms': 3500, 'session_done_ms': 4000})
+            'first_audio_0_ms': 1000, 'first_audio_1_ms': 3000, 'session_done_ms': 4000})
 
     def test_websocket_row_with_different_work_is_inconclusive(self):
         arms = self.arms()
         for arm, deltas in zip(arms, (2, 2, 2, 3)):
-            metrics = {f'delta_{k}_ms': 10.0 * k for k in range(1, deltas + 1)}
             arm['requests']['websocket'] = {'work': {'deltas': deltas},
-                                            'metrics': {**metrics, 'completed_ms': 100.0}}
+                                            'metrics': {'first_delta_ms': 10.0, 'completed_ms': 100.0}}
         phases, diverged = service_phases.summarize(arms)
         self.assertIn('websocket', diverged)
         rows = {p['key']: p for p in phases if p['group'] == 'websocket'}
-        self.assertEqual(set(rows), {'websocket.delta_1_ms', 'websocket.delta_2_ms', 'websocket.completed_ms'})
+        self.assertEqual(set(rows), {'websocket.first_delta_ms', 'websocket.completed_ms'})
         self.assertEqual({p['verdict'] for p in rows.values()}, {'noisy'})
-        # The last head arm's third delta has no base to compare.
-        arms[1]['requests']['websocket']['metrics']['delta_3_ms'] = 30.0
-        arms[3]['requests']['websocket']['metrics'].pop('delta_3_ms')
+        # A metric only the first head arm has gets no base to compare.
+        arms[1]['requests']['websocket']['metrics']['first_audio_2_ms'] = 30.0
         arms[1]['requests']['websocket']['work']['deltas'] = 3
         phases, _ = service_phases.summarize(arms)
-        third = next(p for p in phases if p['key'] == 'websocket.delta_3_ms')
-        self.assertEqual((third['base'], third['head'], third['verdict']), ([None, None], [30.0, None], 'noisy'))
+        extra = next(p for p in phases if p['key'] == 'websocket.first_audio_2_ms')
+        self.assertEqual((extra['base'], extra['head'], extra['verdict']), ([None, None], [30.0, None], 'noisy'))
 
     def test_npu_fallback_fails_the_timing_arm(self):
         with tempfile.TemporaryDirectory() as directory:
