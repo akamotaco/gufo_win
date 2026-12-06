@@ -205,6 +205,26 @@ void Exl3GatherScales(const std::uint8_t* base, const std::uint64_t* offsets,
                       const std::uint32_t* blocks, std::uint32_t dst_len,
                       __half* dst, hipStream_t stream);
 
+/// In-place rank-1 Householder/projection ablation per row:
+/// y[r] -= (*lambda_ptr) * dot(y[r], v) * v. No-op when *lambda_ptr == 0.
+[[nodiscard]] bool Exl3HouseholderF32(float* y, const float* v,
+                                      const float* lambda_ptr,
+                                      std::uint32_t rows, std::uint32_t hidden,
+                                      hipStream_t stream);
+[[nodiscard]] bool Exl3HouseholderF16(__half* y, const float* v,
+                                      const float* lambda_ptr,
+                                      std::uint32_t rows, std::uint32_t hidden,
+                                      hipStream_t stream);
+
+/// Adds low-rank lm_head LoRA delta: out[r, v] += sum_k B[v, k] * (A[k] . x[r]).
+/// A is [rank][hidden] F32 (pre-scaled by strength), B is [vocab][rank] F16.
+[[nodiscard]] bool Exl3LmHeadLoraAdd(const float* x, const float* a,
+                                     const __half* b, float* tmp, float* out,
+                                     std::uint32_t rows, std::uint32_t rank,
+                                     std::uint32_t hidden, std::uint32_t vocab,
+                                     std::uint32_t tmp_max_rows,
+                                     hipStream_t stream);
+
 }  // namespace gufo::ext::qwen38_flash_next_exl3::rocm
 
 #endif  // QWEN38_FLASH_NEXT_EXL3_ROCM_EXL3_HPP_

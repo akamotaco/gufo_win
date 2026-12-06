@@ -1800,4 +1800,159 @@ void Exl3GatherScales(const std::uint8_t* base, const std::uint64_t* offsets,
                      base, offsets, count, src_len, blocks, dst_len, dst);
 }
 
+namespace {
+
+template <typename T>
+__device__ __forceinline__ float LoadElemF32(T x);
+template <>
+__device__ __forceinline__ float LoadElemF32<float>(float x) {
+  return x;
+}
+template <>
+__device__ __forceinline__ float LoadElemF32<__half>(__half x) {
+  return __half2float(x);
+}
+
+template <typename T>
+__device__ __forceinline__ T StoreElemFromF32(float x);
+template <>
+__device__ __forceinline__ float StoreElemFromF32<float>(float x) {
+  return x;
+}
+template <>
+__device__ __forceinline__ __half StoreElemFromF32<__half>(float x) {
+  return __float2half(x);
+}
+
+template <typename T>
+__global__ void Exl3HouseholderKernel(T* __restrict__ y,
+                                      const float* __restrict__ v,
+                                      const float* __restrict__ lambda_ptr,
+                                      std::uint32_t hidden) {
+  const float lam = *lambda_ptr;
+  if (lam == 0.0f)
+    return;
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  T* row_ptr = y + static_cast<std::size_t>(row) * hidden;
+  float acc = 0.0f;
+  for (std::uint32_t i = tid; i < hidden; i += 256)
+    acc += LoadElemF32<T>(row_ptr[i]) * v[i];
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_down(acc, off);
+  __shared__ float s_warp[8];
+  __shared__ float s_scale;
+  if ((tid & 31U) == 0U)
+    s_warp[tid >> 5] = acc;
+  __syncthreads();
+  if (tid == 0U) {
+    float dot = 0.0f;
+    for (int w = 0; w < 8; ++w)
+      dot += s_warp[w];
+    s_scale = lam * dot;
+  }
+  __syncthreads();
+  const float scale = s_scale;
+  for (std::uint32_t i = tid; i < hidden; i += 256)
+    row_ptr[i] = StoreElemFromF32<T>(LoadElemF32<T>(row_ptr[i]) - scale * v[i]);
+}
+
+}  // namespace
+
+bool Exl3HouseholderF32(float* y, const float* v, const float* lambda_ptr,
+                        std::uint32_t rows, std::uint32_t hidden,
+                        hipStream_t stream) {
+  if (rows == 0 || hidden == 0)
+    return true;
+  hipLaunchKernelGGL(Exl3HouseholderKernel<float>, dim3(rows), dim3(256), 0,
+                     stream, y, v, lambda_ptr, hidden);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool Exl3HouseholderF16(__half* y, const float* v, const float* lambda_ptr,
+                        std::uint32_t rows, std::uint32_t hidden,
+                        hipStream_t stream) {
+  if (rows == 0 || hidden == 0)
+    return true;
+  hipLaunchKernelGGL(Exl3HouseholderKernel<__half>, dim3(rows), dim3(256), 0,
+                     stream, y, v, lambda_ptr, hidden);
+  return hipGetLastError() == hipSuccess;
+}
+
+namespace {
+
+__global__ void Exl3LoraProjAKernel(const float* __restrict__ x,
+                                    const float* __restrict__ a,
+                                    float* __restrict__ tmp,
+                                    std::uint32_t rank, std::uint32_t hidden) {
+  const std::uint32_t k = blockIdx.x;
+  const std::uint32_t r = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  const float* x_row = x + static_cast<std::size_t>(r) * hidden;
+  const float* a_row = a + static_cast<std::size_t>(k) * hidden;
+  float acc = 0.0f;
+  for (std::uint32_t i = tid; i < hidden; i += 256)
+    acc += a_row[i] * x_row[i];
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_down(acc, off);
+  __shared__ float s_warp[8];
+  if ((tid & 31U) == 0U)
+    s_warp[tid >> 5] = acc;
+  __syncthreads();
+  if (tid == 0U) {
+    float dot = 0.0f;
+    for (int w = 0; w < 8; ++w)
+      dot += s_warp[w];
+    tmp[static_cast<std::size_t>(r) * rank + k] = dot;
+  }
+}
+
+__global__ void Exl3LoraProjBAddKernel(const __half* __restrict__ b,
+                                       const float* __restrict__ tmp,
+                                       float* __restrict__ out,
+                                       std::uint32_t rank,
+                                       std::uint32_t vocab) {
+  const std::uint32_t r = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float s_tmp[64];
+  if (tid < rank)
+    s_tmp[tid] = tmp[static_cast<std::size_t>(r) * rank + tid];
+  __syncthreads();
+  const std::uint32_t v = blockIdx.x * 256U + tid;
+  if (v >= vocab)
+    return;
+  const __half* b_row = b + static_cast<std::size_t>(v) * rank;
+  float acc = 0.0f;
+  for (std::uint32_t k = 0; k < rank; ++k)
+    acc += __half2float(b_row[k]) * s_tmp[k];
+  out[static_cast<std::size_t>(r) * vocab + v] += acc;
+}
+
+}  // namespace
+
+bool Exl3LmHeadLoraAdd(const float* x, const float* a, const __half* b,
+                       float* tmp, float* out, std::uint32_t rows,
+                       std::uint32_t rank, std::uint32_t hidden,
+                       std::uint32_t vocab, std::uint32_t tmp_max_rows,
+                       hipStream_t stream) {
+  if (rows == 0 || rank == 0 || rank > 64 || hidden == 0 || vocab == 0 ||
+      tmp_max_rows == 0)
+    return true;
+  const std::uint32_t grid_v = (vocab + 255U) / 256U;
+  for (std::uint32_t r0 = 0; r0 < rows; r0 += tmp_max_rows) {
+    const std::uint32_t chunk = std::min(tmp_max_rows, rows - r0);
+    const float* x_ptr = x + static_cast<std::size_t>(r0) * hidden;
+    float* out_ptr = out + static_cast<std::size_t>(r0) * vocab;
+    hipLaunchKernelGGL(Exl3LoraProjAKernel, dim3(rank, chunk), dim3(256), 0,
+                       stream, x_ptr, a, tmp, rank, hidden);
+    if (hipGetLastError() != hipSuccess)
+      return false;
+    hipLaunchKernelGGL(Exl3LoraProjBAddKernel, dim3(grid_v, chunk), dim3(256),
+                       0, stream, b, tmp, out_ptr, rank, vocab);
+    if (hipGetLastError() != hipSuccess)
+      return false;
+  }
+  return true;
+}
+
 }  // namespace gufo::ext::qwen38_flash_next_exl3::rocm

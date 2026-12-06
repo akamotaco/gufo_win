@@ -4,9 +4,16 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -182,6 +189,79 @@ public:
     layer_offset_ = std::move(layout.layer_offset);
     layer_ready_.assign(a.limits.layers.size(), 0);
     layers_ = a.limits.layers;
+    hidden_ = a.limits.output.cols();
+    vocab_ = a.limits.output.rows();
+    abliterate_layers_ = static_cast<std::uint32_t>(a.limits.layers.size());
+    if (layout.abliterate_bytes != 0) {
+      abliterate_dev_ = reinterpret_cast<float*>(base + layout.abliterate);
+      if (const char* path = std::getenv("GUFO_EXL3_ABLITERATE");
+          path != nullptr && path[0] != '\0') {
+        abliterate_path_ = path;
+        if (!LoadAbliterateFile(a.stream, error))
+          return false;
+        abliterate_enabled_ = true;
+      }
+    }
+    if (layout.lm_lora_a_bytes != 0) {
+      lm_lora_a_ = reinterpret_cast<float*>(base + layout.lm_lora_a);
+      lm_lora_b_ = reinterpret_cast<__half*>(base + layout.lm_lora_b);
+      lm_lora_tmp_ = reinterpret_cast<float*>(base + layout.lm_lora_tmp);
+      lm_lora_tmp_rows_ = layout.lm_lora_tmp_rows;
+      if (const char* lp = std::getenv("GUFO_EXL3_LM_HEAD_LORA");
+          lp != nullptr && lp[0] != '\0') {
+        lm_lora_path_ = lp;
+        if (!LoadLmHeadLoraFile(a.stream, error))
+          return false;
+        lm_lora_enabled_ = (lm_lora_strength_ != 0.0f);
+      }
+    }
+    if (const char* probe = std::getenv("GUFO_EXL3_PROBE_OUT");
+        probe != nullptr && probe[0] != '\0') {
+      probe_path_ = probe;
+      probe_enabled_ = true;
+      if (const char* mn = std::getenv("GUFO_EXL3_PROBE_MIN_TOKENS");
+          mn != nullptr && mn[0] != '\0') {
+        const long v = std::strtol(mn, nullptr, 10);
+        if (v > 0)
+          probe_min_tokens_ = static_cast<std::uint32_t>(v);
+      }
+      probe_host_.resize(hidden_);
+    }
+    return true;
+  }
+
+  bool Attention(const StageContext& ctx, const fn::AttentionArgs& args,
+                 const float* x, float* out) override {
+    const std::uint32_t il = ctx.layer.index();
+    if (il == 0)
+      MaybeReloadAbliterate(ctx);
+    if (!ctx.defaults.Attention(ctx, args, x, out))
+      return false;
+    if (probe_enabled_)
+      MaybeProbeVec(ctx, 0, out);
+    if (abliterate_enabled_ && il < abliterate_layers_) {
+      if (!rocm::Exl3HouseholderF32(out, VecAttn(il), LamAttn(il), ctx.n_tokens,
+                                    hidden_, ctx.stream))
+        return Fail(ctx, "EXL3 attention ablation failed");
+    }
+    return true;
+  }
+
+  bool LinearAttention(const StageContext& ctx,
+                       const fn::LinearAttentionArgs& args, const float* x,
+                       float* out) override {
+    const std::uint32_t il = ctx.layer.index();
+    if (il == 0)
+      MaybeReloadAbliterate(ctx);
+    if (!ctx.defaults.LinearAttention(ctx, args, x, out))
+      return false;
+    if (probe_enabled_)
+      MaybeProbeVec(ctx, 0, out);
+    if (abliterate_enabled_ && il < abliterate_layers_) {
+      if (!rocm::Exl3HouseholderF32(out, VecAttn(il), LamAttn(il), ctx.n_tokens,
+                                    hidden_, ctx.stream))
+        return Fail(ctx, "EXL3 linear-attention ablation failed");
+    }
     return true;
   }
 
@@ -213,7 +293,16 @@ public:
             : rocm::Exl3Linear(weights, in.x, w.cols(), in.slots, in.ids, out,
                                w.rows(), in.rows * in.slots, scratch_,
                                ctx.stream);
-    return ok || Fail(ctx, "EXL3 projection failed");
+    if (!ok)
+      return Fail(ctx, "EXL3 projection failed");
+    if (lm_lora_enabled_ && dense && w.rows() == vocab_ &&
+        w.cols() == hidden_) {
+      if (!rocm::Exl3LmHeadLoraAdd(in.x, lm_lora_a_, lm_lora_b_, lm_lora_tmp_,
+                                   out, in.rows, lm_lora_rank_, hidden_, vocab_,
+                                   lm_lora_tmp_rows_, ctx.stream))
+        return Fail(ctx, "EXL3 lm_head LoRA add failed");
+    }
+    return true;
   }
 
   bool LinearGroup(const StageContext& ctx, std::span<const LinearJob> jobs,
@@ -271,7 +360,8 @@ public:
       return ctx.defaults.MoeFfn(ctx, routing, x, out);
     if (ctx.phase == Phase::kPrompt)
       return PromptMoe(ctx, routing, x, out);
-    if (!routing.last_only && DecodeMoe(ctx, routing, x, out))
+    if ((!routing.last_only || abliterate_enabled_) &&
+        DecodeMoe(ctx, routing, x, out))
       return true;
     return ctx.defaults.MoeFfn(ctx, routing, x, out);
   }
@@ -315,6 +405,14 @@ private:
     std::size_t q8{0};
     std::size_t layers{0};
     std::vector<std::size_t> layer_offset;  ///< [layers + 1], from `layers`
+    std::size_t abliterate{0};
+    std::size_t abliterate_bytes{0};
+    std::size_t lm_lora_a{0};
+    std::size_t lm_lora_a_bytes{0};
+    std::size_t lm_lora_b{0};
+    std::size_t lm_lora_b_bytes{0};
+    std::size_t lm_lora_tmp{0};
+    std::uint32_t lm_lora_tmp_rows{0};
     std::size_t total{0};
   };
 
@@ -348,6 +446,35 @@ private:
       p.layer_offset[il + 1] = p.layer_offset[il] + bytes;
     }
     p.layers = take(p.layer_offset.back());
+    if (const char* ab = std::getenv("GUFO_EXL3_ABLITERATE");
+        ab != nullptr && ab[0] != '\0') {
+      const std::size_t n_layers = limits.layers.size();
+      const std::size_t hidden = limits.output.cols();
+      p.abliterate_bytes =
+          (2 * n_layers + 2 * n_layers * hidden) * sizeof(float);
+      p.abliterate = take(p.abliterate_bytes);
+    }
+    if (const char* lp = std::getenv("GUFO_EXL3_LM_HEAD_LORA");
+        lp != nullptr && lp[0] != '\0') {
+      std::ifstream in(lp, std::ios::binary);
+      std::uint32_t hdr[5]{};
+      if (in && in.read(reinterpret_cast<char*>(hdr), sizeof(hdr)) &&
+          std::memcmp(&hdr[0], "QFNL", 4) == 0 && hdr[1] == 1 &&
+          hdr[2] > 0 && hdr[2] <= 64 && hdr[3] == limits.output.cols() &&
+          hdr[4] == limits.output.rows()) {
+        const std::size_t rank = hdr[2];
+        const std::size_t hidden = hdr[3];
+        const std::size_t vocab = hdr[4];
+        p.lm_lora_a_bytes = rank * hidden * sizeof(float);
+        p.lm_lora_b_bytes = vocab * rank * sizeof(__half);
+        p.lm_lora_tmp_rows = std::max<std::uint32_t>(64U, limits.max_batch);
+        p.lm_lora_a = take(p.lm_lora_a_bytes);
+        p.lm_lora_b = take(p.lm_lora_b_bytes);
+        p.lm_lora_tmp =
+            take(static_cast<std::size_t>(p.lm_lora_tmp_rows) * rank *
+                 sizeof(float));
+      }
+    }
     p.total = at;
     return true;
   }
@@ -392,6 +519,16 @@ private:
     if (!rocm::Exl3LinearGroup(jobs, 4, scratch_, ctx.stream) ||
         !rocm::Exl3LinearGroup(jobs + 4, 2, scratch_, ctx.stream))
       return false;
+    if (probe_enabled_)
+      MaybeProbeMoe(ctx, routing, s.down, nullptr, s.shared_out);
+    if (abliterate_enabled_ && l.index() < abliterate_layers_) {
+      const std::uint32_t il = l.index();
+      if (!rocm::Exl3HouseholderF32(s.down, VecMoe(il), LamMoe(il), slots,
+                                    hidden, ctx.stream) ||
+          !rocm::Exl3HouseholderF32(s.shared_out, VecMoe(il), LamMoe(il),
+                                    n_tokens, hidden, ctx.stream))
+        return false;
+    }
     ctx.defaults.MoeEpilogue(ctx, routing, out, false);
     return true;
   }
@@ -488,7 +625,235 @@ private:
     // The epilogue reads the shared expert's output.
     if (!ctx.defaults.JoinSide(ctx))
       return false;
+    if (probe_enabled_)
+      MaybeProbeMoe(ctx, routing, nullptr, down_half, s.shared_out);
+    if (abliterate_enabled_ && l.index() < abliterate_layers_) {
+      const std::uint32_t il = l.index();
+      if (!rocm::Exl3HouseholderF16(down_half, VecMoe(il), LamMoe(il), slots,
+                                    hidden, ctx.stream) ||
+          !rocm::Exl3HouseholderF32(s.shared_out, VecMoe(il), LamMoe(il),
+                                    n_tokens, hidden, ctx.stream))
+        return Fail(ctx, "EXL3 prompt MoE ablation failed");
+    }
     ctx.defaults.MoeEpilogue(ctx, routing, out, true);
+    return true;
+  }
+
+  const float* LamAttn(std::uint32_t il) const noexcept {
+    return abliterate_dev_ + il;
+  }
+  const float* LamMoe(std::uint32_t il) const noexcept {
+    return abliterate_dev_ + abliterate_layers_ + il;
+  }
+  const float* VecAttn(std::uint32_t il) const noexcept {
+    return abliterate_dev_ + 2 * abliterate_layers_ +
+           static_cast<std::size_t>(il) * hidden_;
+  }
+  const float* VecMoe(std::uint32_t il) const noexcept {
+    return abliterate_dev_ + 2 * abliterate_layers_ +
+           static_cast<std::size_t>(abliterate_layers_ + il) * hidden_;
+  }
+
+  bool LoadAbliterateFile(hipStream_t stream, std::string* error) {
+    std::ifstream in(abliterate_path_, std::ios::binary);
+    if (!in) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_ABLITERATE: failed to open " + abliterate_path_;
+      return false;
+    }
+    std::uint32_t hdr[4]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!in || std::memcmp(&hdr[0], "QFNV", 4) != 0 || hdr[1] != 1 ||
+        hdr[2] != abliterate_layers_ || hdr[3] != hidden_) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_ABLITERATE: invalid header in " + abliterate_path_;
+      return false;
+    }
+    const std::size_t floats =
+        2 * static_cast<std::size_t>(abliterate_layers_) +
+        2 * static_cast<std::size_t>(abliterate_layers_) * hidden_;
+    std::vector<float> buf(floats);
+    in.read(reinterpret_cast<char*>(buf.data()),
+            static_cast<std::streamsize>(floats * sizeof(float)));
+    if (!in) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_ABLITERATE: truncated file " + abliterate_path_;
+      return false;
+    }
+    if (hipMemcpyAsync(abliterate_dev_, buf.data(), floats * sizeof(float),
+                       hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_ABLITERATE: H2D upload failed";
+      return false;
+    }
+    std::error_code ec;
+    abliterate_mtime_ = std::filesystem::last_write_time(abliterate_path_, ec);
+    return true;
+  }
+
+  void MaybeReloadAbliterate(const StageContext& ctx) {
+    if (!abliterate_enabled_ || ctx.n_tokens < 2)
+      return;
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(ctx.stream, &cap) == hipSuccess &&
+        cap != hipStreamCaptureStatusNone)
+      return;
+    std::error_code ec;
+    const auto mt = std::filesystem::last_write_time(abliterate_path_, ec);
+    if (ec || mt == abliterate_mtime_)
+      return;
+    std::string ignored;
+    (void)LoadAbliterateFile(ctx.stream, &ignored);
+  }
+
+  void WriteProbeRecord(std::uint32_t layer_idx, std::uint32_t tag,
+                        std::uint32_t n_tokens, const float* vec) {
+    std::lock_guard<std::mutex> lock(probe_mu_);
+    std::ofstream out(probe_path_, std::ios::binary | std::ios::app);
+    if (!out)
+      return;
+    const std::uint32_t rec[3]{layer_idx, tag, n_tokens};
+    out.write(reinterpret_cast<const char*>(rec), sizeof(rec));
+    out.write(reinterpret_cast<const char*>(vec),
+              static_cast<std::streamsize>(hidden_ * sizeof(float)));
+  }
+
+  void MaybeProbeVec(const StageContext& ctx, std::uint32_t tag,
+                     const float* buf) {
+    if (ctx.n_tokens < probe_min_tokens_ || buf == nullptr)
+      return;
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(ctx.stream, &cap) == hipSuccess &&
+        cap != hipStreamCaptureStatusNone)
+      return;
+    const float* last =
+        buf + static_cast<std::size_t>(ctx.n_tokens - 1) * hidden_;
+    if (hipMemcpyAsync(probe_host_.data(), last, hidden_ * sizeof(float),
+                       hipMemcpyDeviceToHost, ctx.stream) != hipSuccess ||
+        hipStreamSynchronize(ctx.stream) != hipSuccess)
+      return;
+    WriteProbeRecord(ctx.layer.index(), tag, ctx.n_tokens, probe_host_.data());
+  }
+
+  void MaybeProbeMoe(const StageContext& ctx, const MoeRouting& routing,
+                     const float* down_f32, const __half* down_f16,
+                     const float* shared_out) {
+    if (ctx.n_tokens < probe_min_tokens_ || shared_out == nullptr)
+      return;
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(ctx.stream, &cap) == hipSuccess &&
+        cap != hipStreamCaptureStatusNone)
+      return;
+    const std::uint32_t last = ctx.n_tokens - 1;
+    const std::uint32_t used = routing.used;
+    std::vector<float> weights(used);
+    float gate = 0.0f;
+    std::vector<float> sh(hidden_);
+    const std::size_t slot_off = static_cast<std::size_t>(last) * used;
+    if (hipMemcpyAsync(weights.data(), routing.weights + slot_off,
+                       used * sizeof(float), hipMemcpyDeviceToHost,
+                       ctx.stream) != hipSuccess ||
+        hipMemcpyAsync(&gate,
+                       routing.router +
+                           static_cast<std::size_t>(last) *
+                               routing.router_stride +
+                           routing.num_experts,
+                       sizeof(float), hipMemcpyDeviceToHost, ctx.stream) !=
+            hipSuccess ||
+        hipMemcpyAsync(sh.data(),
+                       shared_out + static_cast<std::size_t>(last) * hidden_,
+                       hidden_ * sizeof(float), hipMemcpyDeviceToHost,
+                       ctx.stream) != hipSuccess)
+      return;
+    std::vector<float> down_rows(static_cast<std::size_t>(used) * hidden_);
+    if (down_f32 != nullptr) {
+      if (hipMemcpyAsync(down_rows.data(), down_f32 + slot_off * hidden_,
+                         down_rows.size() * sizeof(float),
+                         hipMemcpyDeviceToHost, ctx.stream) != hipSuccess)
+        return;
+    } else if (down_f16 != nullptr) {
+      std::vector<__half> tmp(down_rows.size());
+      if (hipMemcpyAsync(tmp.data(), down_f16 + slot_off * hidden_,
+                         tmp.size() * sizeof(__half), hipMemcpyDeviceToHost,
+                         ctx.stream) != hipSuccess ||
+          hipStreamSynchronize(ctx.stream) != hipSuccess)
+        return;
+      for (std::size_t i = 0; i < tmp.size(); ++i)
+        down_rows[i] = __half2float(tmp[i]);
+    } else {
+      return;
+    }
+    if (down_f32 != nullptr && hipStreamSynchronize(ctx.stream) != hipSuccess)
+      return;
+    const float g = 1.0f / (1.0f + std::exp(-gate));
+    for (std::uint32_t j = 0; j < hidden_; ++j) {
+      float acc = g * sh[j];
+      for (std::uint32_t s = 0; s < used; ++s)
+        acc += weights[s] * down_rows[static_cast<std::size_t>(s) * hidden_ + j];
+      probe_host_[j] = acc;
+    }
+    WriteProbeRecord(ctx.layer.index(), 1, ctx.n_tokens, probe_host_.data());
+  }
+
+  bool LoadLmHeadLoraFile(hipStream_t stream, std::string* error) {
+    std::ifstream in(lm_lora_path_, std::ios::binary);
+    if (!in) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_LM_HEAD_LORA: failed to open " + lm_lora_path_;
+      return false;
+    }
+    std::uint32_t hdr[5]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!in || std::memcmp(&hdr[0], "QFNL", 4) != 0 || hdr[1] != 1 ||
+        hdr[2] == 0 || hdr[2] > 64 || hdr[3] != hidden_ || hdr[4] != vocab_) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_LM_HEAD_LORA: invalid header in " + lm_lora_path_;
+      return false;
+    }
+    lm_lora_rank_ = hdr[2];
+    lm_lora_strength_ = 1.0f;
+    if (const char* s = std::getenv("GUFO_EXL3_LM_HEAD_LORA_STRENGTH");
+        s != nullptr && s[0] != '\0') {
+      lm_lora_strength_ = std::strtof(s, nullptr);
+    }
+    float latin_scale = 0.0f;
+    if (const char* ls = std::getenv("GUFO_EXL3_LM_HEAD_LORA_LATIN_SCALE");
+        ls != nullptr && ls[0] != '\0') {
+      latin_scale = std::strtof(ls, nullptr);
+    }
+    const std::size_t a_elems = static_cast<std::size_t>(lm_lora_rank_) * hidden_;
+    const std::size_t b_elems = static_cast<std::size_t>(vocab_) * lm_lora_rank_;
+    std::vector<float> a_host(a_elems);
+    std::vector<__half> b_host(b_elems);
+    in.read(reinterpret_cast<char*>(a_host.data()),
+            static_cast<std::streamsize>(a_elems * sizeof(float)));
+    in.read(reinterpret_cast<char*>(b_host.data()),
+            static_cast<std::streamsize>(b_elems * sizeof(__half)));
+    if (!in) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_LM_HEAD_LORA: truncated file " + lm_lora_path_;
+      return false;
+    }
+    for (float& v : a_host)
+      v *= lm_lora_strength_;
+    if (latin_scale != 1.0f) {
+      for (__half& h : b_host) {
+        const float v = __half2float(h);
+        const float av = std::fabs(v);
+        if (av > 0.0f && av < 2.5f)
+          h = __float2half(v * latin_scale);
+      }
+    }
+    if (hipMemcpyAsync(lm_lora_a_, a_host.data(), a_elems * sizeof(float),
+                       hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(lm_lora_b_, b_host.data(), b_elems * sizeof(__half),
+                       hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+      if (error != nullptr)
+        *error = "GUFO_EXL3_LM_HEAD_LORA: H2D upload failed";
+      return false;
+    }
     return true;
   }
 
@@ -498,6 +863,26 @@ private:
   std::vector<std::size_t> layer_offset_;
   std::vector<std::uint8_t> layer_ready_;
   std::span<const fn::Layer> layers_;
+  std::uint32_t hidden_{0};
+  std::uint32_t vocab_{0};
+  bool abliterate_enabled_{false};
+  std::uint32_t abliterate_layers_{0};
+  float* abliterate_dev_{nullptr};
+  std::string abliterate_path_;
+  std::filesystem::file_time_type abliterate_mtime_{};
+  bool lm_lora_enabled_{false};
+  std::uint32_t lm_lora_rank_{0};
+  float lm_lora_strength_{1.0f};
+  float* lm_lora_a_{nullptr};
+  __half* lm_lora_b_{nullptr};
+  float* lm_lora_tmp_{nullptr};
+  std::uint32_t lm_lora_tmp_rows_{0};
+  std::string lm_lora_path_;
+  bool probe_enabled_{false};
+  std::uint32_t probe_min_tokens_{4};
+  std::string probe_path_;
+  std::vector<float> probe_host_;
+  std::mutex probe_mu_;
 };
 
 }  // namespace
