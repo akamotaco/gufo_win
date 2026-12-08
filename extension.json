@@ -27,12 +27,7 @@
         "dflash2"
       ],
       "target": "gufo_qwen38_flash_next_fitq_hip",
-      "entry": "qwen38_flash_next_fitq_provider_register",
-      "serving": {
-        "draft_options": {
-          "dflash2": "--dflash-model"
-        }
-      }
+      "entry": "qwen38_flash_next_fitq_provider_register"
     }
   ],
   "models": [
