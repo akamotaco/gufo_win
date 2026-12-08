@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "name": "qwen38_flash_next_fitq",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.46",
+  "entry": "qwen38_flash_next_fitq_register",
+  "registration_target": "gufo_qwen38_flash_next_fitq",
+  "depends": [
+    "qwen38_flash_next"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "flash-next-fitq",
+      "capability": "text_generation",
+      "keys": [
+        "manifest:fitq-qwen4_exp",
+        "manifest:fitq-Qwen4ExpForConditionalGeneration"
+      ],
+      "model_ids": [
+        "flash-next-fitq"
+      ],
+      "speculative": [],
+      "target": "gufo_qwen38_flash_next_fitq_hip",
+      "entry": "qwen38_flash_next_fitq_provider_register"
+    }
+  ],
+  "models": [
+    {
+      "id": "flash-next-fitq",
+      "provider": "flash-next-fitq",
+      "license": "qwen-community-1.0",
+      "description": "Qwen3.8 Flash-Next, FITQ 3.90 bpw (Morrowmake)",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake",
+            "revision": "0cca81faa3c94599bcce7932b235909f8523fdad"
+          },
+          "include": [
+            "*.fitq",
+            "*.json",
+            "*.jinja",
+            "*.txt",
+            "LICENSE"
+          ],
+          "entry": "."
+        }
+      ]
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_qwen38_flash_next_fitq": {
+      "requires": []
+    },
+    "gufo_qwen38_flash_next_fitq_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "qwen38_flash_next_fitq_format_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "qwen38_flash_next_fitq_ops_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": []
+}
