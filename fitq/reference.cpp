@@ -161,6 +161,23 @@ void WriteRowF16(const float* x, std::uint8_t* out, std::size_t cols) {
     dst[i] = FloatToHalf(x[i]);
 }
 
+void ApplyLowRankDelta(float* row, std::uint32_t K, std::uint32_t dst_r,
+                       const FitqAddLowRank* add_lr) {
+  if (add_lr == nullptr || add_lr->rank == 0U || add_lr->a == nullptr ||
+      add_lr->b == nullptr)
+    return;
+  const float* b_row =
+      add_lr->b + static_cast<std::size_t>(dst_r) * add_lr->rank;
+  for (std::uint32_t k = 0; k < add_lr->rank; ++k) {
+    const float bk = b_row[k];
+    if (bk == 0.0F)
+      continue;
+    const float* ak = add_lr->a + static_cast<std::size_t>(k) * K;
+    for (std::uint32_t c = 0; c < K; ++c)
+      row[c] += bk * ak[c];
+  }
+}
+
 void UnrotatePlain8Impl(const std::uint8_t* u8, const std::uint16_t* s_row,
                         std::uint32_t N, std::uint32_t K,
                         const std::uint32_t* sign_in, std::uint32_t rot_in,
@@ -171,7 +188,8 @@ void UnrotatePlain8Impl(const std::uint8_t* u8, const std::uint16_t* s_row,
                         std::uint32_t col_block_size,
                         std::uint8_t* dst_out, bool out_f16,
                         const float* left_ablate_vec,
-                        float left_ablate_lam) {
+                        float left_ablate_lam,
+                        const FitqAddLowRank* add_low_rank) {
   // Process in independent chunks of `chunk_rows = max(rot_out, 1)` rows so
   // each worker thread runs with tiny L2-resident buffers and zero giant N*K
   // temporary FP32 allocation (unless left-side Householder projection is
@@ -387,17 +405,19 @@ void UnrotatePlain8Impl(const std::uint8_t* u8, const std::uint16_t* s_row,
         }
       }
 
-      // 3. Optional column block permutation + Q8_0 quantization to dst row.
+      // 3. Optional column block permutation, low-rank delta, and quantization.
       for (std::uint32_t r = 0; r < chunk_rows; ++r) {
         const std::uint32_t dst_r = dst_of_src_row[r0 + r];
         if (dst_r == UINT32_MAX)
           continue;
-        const float* src_row = block.data() + static_cast<std::size_t>(r) * K;
-        const float* quant_src = src_row;
+        float* src_row = block.data() + static_cast<std::size_t>(r) * K;
+        float* quant_src = src_row;
         if (!col_blocks.empty()) {
           PermuteVectorBlocks(perm_row.data(), src_row, K, col_blocks, col_block_size);
           quant_src = perm_row.data();
         }
+        if (add_low_rank != nullptr)
+          ApplyLowRankDelta(quant_src, K, dst_r, add_low_rank);
         if (out_f16)
           WriteRowF16(quant_src, dst_out + static_cast<std::size_t>(dst_r) * out_row_bytes, K);
         else
@@ -430,11 +450,12 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t col_block_size,
                           std::uint8_t* q8_out,
                           const float* left_ablate_vec,
-                          float left_ablate_lam) {
+                          float left_ablate_lam,
+                          const FitqAddLowRank* add_low_rank) {
   UnrotatePlain8Impl(u8, s_row, N, K, sign_in, rot_in, sign_out, rot_out,
                      row_blocks, row_block_size, col_blocks, col_block_size,
                      q8_out, /*out_f16=*/false, left_ablate_vec,
-                     left_ablate_lam);
+                     left_ablate_lam, add_low_rank);
 }
 
 void UnrotatePlain8ToF16(const std::uint8_t* u8, const std::uint16_t* s_row,
@@ -449,7 +470,7 @@ void UnrotatePlain8ToF16(const std::uint8_t* u8, const std::uint16_t* s_row,
   UnrotatePlain8Impl(u8, s_row, N, K, sign_in, rot_in, sign_out, rot_out,
                      row_blocks, row_block_size, col_blocks, col_block_size,
                      reinterpret_cast<std::uint8_t*>(f16_out), /*out_f16=*/true,
-                     nullptr, 0.0F);
+                     nullptr, 0.0F, nullptr);
 }
 
 void ReferencePackedLinearA8(const FitqCodeInfo& ci,

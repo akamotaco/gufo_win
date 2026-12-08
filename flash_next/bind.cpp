@@ -127,6 +127,99 @@ bool LoadAbliterateIfSet(std::uint32_t num_layers, std::uint32_t hidden,
   return true;
 }
 
+struct LmHeadLora {
+  bool enabled{false};
+  std::uint32_t rank{0};
+  std::vector<float> a;  // [rank, hidden] (scaled by strength)
+  std::vector<float> b;  // [vocab, rank] (scaled by latin_scale)
+
+  FitqAddLowRank View() const noexcept {
+    return FitqAddLowRank{a.data(), b.data(), enabled ? rank : 0U};
+  }
+};
+
+bool LoadLmHeadLoraIfSet(std::uint32_t hidden, std::uint32_t vocab,
+                         LmHeadLora* out, std::string* error) {
+  const char* path = std::getenv("GUFO_FITQ_LM_HEAD_LORA");
+  if (path == nullptr || path[0] == '\0')
+    return true;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_LM_HEAD_LORA: failed to open ") + path;
+    return false;
+  }
+  std::uint32_t hdr[5]{};
+  in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+  if (!in || std::memcmp(&hdr[0], "QFNL", 4) != 0 || hdr[1] != 1U ||
+      hdr[2] == 0U || hdr[2] > 64U || hdr[3] != hidden || hdr[4] != vocab) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_LM_HEAD_LORA: invalid QFNL header in ") + path;
+    return false;
+  }
+  const std::uint32_t rank = hdr[2];
+  float strength = 1.0F;
+  if (const char* s = std::getenv("GUFO_FITQ_LM_HEAD_LORA_STRENGTH");
+      s != nullptr && s[0] != '\0')
+    strength = std::strtof(s, nullptr);
+  float latin_scale = 0.0F;
+  if (const char* ls = std::getenv("GUFO_FITQ_LM_HEAD_LORA_LATIN_SCALE");
+      ls != nullptr && ls[0] != '\0')
+    latin_scale = std::strtof(ls, nullptr);
+
+  if (strength == 0.0F) {
+    std::fprintf(stderr,
+                 "[FITQ] GUFO_FITQ_LM_HEAD_LORA_STRENGTH=0; skipping %s\n",
+                 path);
+    return true;
+  }
+
+  const std::size_t a_elems = static_cast<std::size_t>(rank) * hidden;
+  const std::size_t b_elems = static_cast<std::size_t>(vocab) * rank;
+  out->a.resize(a_elems);
+  std::vector<std::uint16_t> b_f16(b_elems);
+  in.read(reinterpret_cast<char*>(out->a.data()),
+          static_cast<std::streamsize>(a_elems * sizeof(float)));
+  in.read(reinterpret_cast<char*>(b_f16.data()),
+          static_cast<std::streamsize>(b_elems * sizeof(std::uint16_t)));
+  if (!in) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_LM_HEAD_LORA: truncated file ") + path;
+    return false;
+  }
+
+  for (float& v : out->a)
+    v *= strength;
+
+  out->b.resize(b_elems);
+  std::uint32_t active_rows = 0;
+  for (std::uint32_t r = 0; r < vocab; ++r) {
+    bool row_nz = false;
+    const std::size_t base = static_cast<std::size_t>(r) * rank;
+    for (std::uint32_t k = 0; k < rank; ++k) {
+      float v = HalfToFloat(b_f16[base + k]);
+      if (latin_scale != 1.0F) {
+        const float av = std::fabs(v);
+        if (av > 0.0F && av < 2.5F)
+          v *= latin_scale;
+      }
+      out->b[base + k] = v;
+      if (v != 0.0F)
+        row_nz = true;
+    }
+    if (row_nz)
+      ++active_rows;
+  }
+
+  std::fprintf(stderr,
+               "[FITQ] Baking QFNL lm_head LoRA (rank=%u, strength=%.2f, "
+               "latin_scale=%.2f, active_rows=%u/%u) from %s\n",
+               rank, strength, latin_scale, active_rows, vocab, path);
+  out->rank = rank;
+  out->enabled = true;
+  return true;
+}
+
 struct Binder {
   const FitqFile& file;
   HostTensors& host;
@@ -260,15 +353,17 @@ struct Binder {
   }
 
   /// Converts a dense 2D matrix (`plain8`, `exact`, or `packed`) to Q8_0 rows
-  /// in original basis, with optional row/col block permutation and optional
-  /// left-side Householder projection W <- (I - lam * v * v^T) * W.
+  /// in original basis, with optional row/col block permutation, optional
+  /// left-side Householder projection W <- (I - lam * v * v^T) * W, and
+  /// optional additive low-rank delta W <- W + B * A.
   TensorRef DenseAsQ8(const std::string& name,
                       const std::vector<std::uint32_t>& row_blocks = {},
                       std::uint32_t row_block_size = 0,
                       const std::vector<std::uint32_t>& col_blocks = {},
                       std::uint32_t col_block_size = 0,
                       const float* left_ablate_vec = nullptr,
-                      float left_ablate_lam = 0.0F) {
+                      float left_ablate_lam = 0.0F,
+                      const FitqAddLowRank* add_low_rank = nullptr) {
     const FitqRecord* rec = Need(name);
     if (rec == nullptr)
       return {};
@@ -311,7 +406,7 @@ struct Binder {
           K, sig_in.empty() ? nullptr : sig_in.data(), rec->rot_in,
           sig_out.empty() ? nullptr : sig_out.data(), rec->rot_out, row_blocks,
           row_block_size, col_blocks, col_block_size, q8_bytes.data(),
-          left_ablate_vec, left_ablate_lam);
+          left_ablate_vec, left_ablate_lam, add_low_rank);
       return HostRef(rec->name, core::GgmlType::kQ8_0, std::move(q8_bytes), K,
                      out_rows);
     }
@@ -337,6 +432,23 @@ struct Binder {
                         static_cast<std::size_t>(col_block_size) * sizeof(float));
           }
           row_ptr = perm_row.data();
+        }
+        if (add_low_rank != nullptr && add_low_rank->rank > 0U) {
+          if (row_ptr != perm_row.data()) {
+            std::memcpy(perm_row.data(), row_ptr,
+                        static_cast<std::size_t>(K) * sizeof(float));
+            row_ptr = perm_row.data();
+          }
+          const float* b_row = add_low_rank->b +
+                               static_cast<std::size_t>(dst_r) * add_low_rank->rank;
+          for (std::uint32_t k = 0; k < add_low_rank->rank; ++k) {
+            const float bk = b_row[k];
+            if (bk == 0.0F)
+              continue;
+            const float* ak = add_low_rank->a + static_cast<std::size_t>(k) * K;
+            for (std::uint32_t c = 0; c < K; ++c)
+              perm_row[c] += bk * ak[c];
+          }
         }
         QuantizeRowQ8_0(row_ptr,
                         q8_bytes.data() + static_cast<std::size_t>(dst_r) *
@@ -836,6 +948,9 @@ std::optional<ModelWeights> BindTrunk(const FitqFile& file, HostTensors& host,
   AbliterateVectors abliterate;
   if (!LoadAbliterateIfSet(c.num_layers, c.hidden_size, &abliterate, error_msg))
     return std::nullopt;
+  LmHeadLora lm_lora;
+  if (!LoadLmHeadLoraIfSet(c.hidden_size, c.vocab_size, &lm_lora, error_msg))
+    return std::nullopt;
   Binder b{file, host, error_msg, abliterate.enabled ? &abliterate : nullptr};
 
   // Derive language-model trunk prefix from meta.names.layers (strip "layers.").
@@ -844,7 +959,9 @@ std::optional<ModelWeights> BindTrunk(const FitqFile& file, HostTensors& host,
     trunk.resize(trunk.size() - 7);
 
   w.token_embd = b.Int8RowAsQ8(file.Names().embedding);
-  w.output = b.DenseAsQ8(file.Names().head);
+  const FitqAddLowRank lora_view = lm_lora.View();
+  w.output = b.DenseAsQ8(file.Names().head, {}, 0U, {}, 0U, nullptr, 0.0F,
+                         lm_lora.enabled ? &lora_view : nullptr);
   w.hc_head = b.Mixer(trunk + "hyper_connection_mixer", false);
 
   w.layers.resize(c.num_layers);

@@ -194,6 +194,18 @@ public:
       const auto sz = std::filesystem::file_size(p, ec);
       id += "+ab:" + p.filename().string() + ":" + std::to_string(ec ? 0ULL : sz);
     }
+    if (const char* lr = std::getenv("GUFO_FITQ_LM_HEAD_LORA");
+        lr != nullptr && lr[0] != '\0') {
+      std::error_code ec;
+      const auto p = std::filesystem::path(lr);
+      const auto sz = std::filesystem::file_size(p, ec);
+      const char* s = std::getenv("GUFO_FITQ_LM_HEAD_LORA_STRENGTH");
+      const char* ls = std::getenv("GUFO_FITQ_LM_HEAD_LORA_LATIN_SCALE");
+      id += "+lr:" + p.filename().string() + ":" +
+            std::to_string(ec ? 0ULL : sz) + ":" +
+            ((s != nullptr && s[0] != '\0') ? s : "1.0") + ":" +
+            ((ls != nullptr && ls[0] != '\0') ? ls : "0.0");
+    }
     return id;
   }
   [[nodiscard]] std::string ModelName() const override {

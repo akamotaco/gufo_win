@@ -33,9 +33,18 @@ void UnrotateMatrixF64(const float* w_tilde, std::uint32_t N, std::uint32_t K,
                        const std::uint32_t* sign_out, std::uint32_t rot_out,
                        float* out);
 
+/// Optional additive low-rank delta `W[r, :] += sum_k b[r, k] * a[k, :]`
+/// baked in FP32 prior to Q8_0 quantization (used for QFNL lm_head HanziFix).
+struct FitqAddLowRank {
+  const float* a{nullptr};  // [rank, K] (pre-scaled by strength)
+  const float* b{nullptr};  // [N, rank] (pre-scaled by latin_scale)
+  std::uint32_t rank{0};
+};
+
 /// Fast FP32 multithreaded unrotation of a `plain8` matrix directly into Q8_0
-/// rows (with optional row/column block permutation for DeltaNet heads and
-/// optional left-side Householder projection W <- (I - lam * v * v^T) * W).
+/// rows (with optional row/column block permutation for DeltaNet heads,
+/// optional left-side Householder projection W <- (I - lam * v * v^T) * W,
+/// and optional additive low-rank delta W <- W + B * A).
 void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t N, std::uint32_t K,
                           const std::uint32_t* sign_in, std::uint32_t rot_in,
@@ -46,7 +55,8 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t col_block_size,
                           std::uint8_t* q8_out,
                           const float* left_ablate_vec = nullptr,
-                          float left_ablate_lam = 0.0F);
+                          float left_ablate_lam = 0.0F,
+                          const FitqAddLowRank* add_low_rank = nullptr);
 
 /// Fast FP32 multithreaded unrotation of a `plain8` matrix directly into F16
 /// rows (with optional row/column block permutation; enables gufo's fused
