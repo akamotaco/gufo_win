@@ -238,7 +238,7 @@ qx::Tensor FitqWeightSource::Upload(const TensorRef& t,
     }
     if (up.Measuring())
       return {};
-    const DeviceFormat& fmt = formats_.emplace_back(DeviceFormat{{}, true});
+    const DeviceFormat& fmt = formats_.emplace_back(DeviceFormat{{}, true, {}});
     return qx::Tensor(dummy, core::GgmlType::kI32, ref.K, ref.N,
                       static_cast<std::uint32_t>(t.experts), &fmt);
   }
@@ -406,7 +406,11 @@ qx::Tensor FitqWeightSource::Upload(const TensorRef& t,
   st.shared_sign_in = ref.shared_sign_in;
   st.fused_gate_up = ref.fused_gate_up;
 
-  const DeviceFormat& fmt = formats_.emplace_back(DeviceFormat{st, false});
+  std::vector<std::uint8_t> host_codes(E);
+  for (std::size_t e = 0; e < E; ++e)
+    host_codes[e] = descs[e].code;
+  const DeviceFormat& fmt =
+      formats_.emplace_back(DeviceFormat{st, false, std::move(host_codes)});
   if (prof_load_) {
     upload_ms_ += std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t_up0)

@@ -351,6 +351,78 @@ struct Binder {
     return {};
   }
 
+  /// Converts a small dense 2D matrix (`plain8` or `exact`) to F16 rows in
+  /// original basis (used for sparse-attention `indexer_q`/`indexer_k` so
+  /// Gufo's single-launch `IndexerDecodeFused` kernel activates during decode).
+  TensorRef DenseAsF16(const std::string& name,
+                       const std::vector<std::uint32_t>& row_blocks = {},
+                       std::uint32_t row_block_size = 0) {
+    const FitqRecord* rec = Need(name);
+    if (rec == nullptr)
+      return {};
+    if (rec->shape.size() != 2) {
+      Fail("expected 2D matrix for " + name);
+      return {};
+    }
+    const auto N = static_cast<std::uint32_t>(rec->shape[0]);
+    const auto K = static_cast<std::uint32_t>(rec->shape[1]);
+    const std::uint32_t out_rows =
+        row_blocks.empty() ? N
+                           : static_cast<std::uint32_t>(row_blocks.size()) *
+                                 row_block_size;
+    std::vector<std::uint8_t> f16_bytes(static_cast<std::size_t>(out_rows) * K *
+                                        2U);
+    auto* f16_ptr = reinterpret_cast<std::uint16_t*>(f16_bytes.data());
+
+    if (rec->kind == FitqKind::kPlain8) {
+      const auto u8 = ReadPart(rec->u8, name + ".u8");
+      const auto srow_raw = ReadPart(rec->s_row, name + ".s_row");
+      std::vector<std::uint32_t> sig_in;
+      std::vector<std::uint32_t> sig_out;
+      if (rec->rot_in > 1U)
+        sig_in = ReadSigns(rec->sign_in, K, rec->rot_in);
+      if (rec->rot_out > 1U) {
+        const auto os_raw = ReadPart(rec->out_signs, name + ".out_signs");
+        if (ok) {
+          sig_out.resize(os_raw.size() / 4);
+          std::memcpy(sig_out.data(), os_raw.data(), os_raw.size());
+        }
+      }
+      if (!ok)
+        return {};
+      UnrotatePlain8ToF16(
+          u8.data(), reinterpret_cast<const std::uint16_t*>(srow_raw.data()), N,
+          K, sig_in.empty() ? nullptr : sig_in.data(), rec->rot_in,
+          sig_out.empty() ? nullptr : sig_out.data(), rec->rot_out, row_blocks,
+          row_block_size, {}, 0U, f16_ptr);
+      return HostRef(rec->name, core::GgmlType::kF16, std::move(f16_bytes), K,
+                     out_rows);
+    }
+
+    if (rec->kind == FitqKind::kExact) {
+      const auto v = ReadExactFloats(*rec);
+      if (!ok)
+        return {};
+      for (std::uint32_t dst_r = 0; dst_r < out_rows; ++dst_r) {
+        std::uint32_t src_r = dst_r;
+        if (!row_blocks.empty()) {
+          const std::uint32_t blk = dst_r / row_block_size;
+          const std::uint32_t off = dst_r % row_block_size;
+          src_r = row_blocks[blk] * row_block_size + off;
+        }
+        const float* row_ptr = v.data() + static_cast<std::size_t>(src_r) * K;
+        std::uint16_t* dst = f16_ptr + static_cast<std::size_t>(dst_r) * K;
+        for (std::uint32_t c = 0; c < K; ++c)
+          dst[c] = FloatToHalf(row_ptr[c]);
+      }
+      return HostRef(rec->name, core::GgmlType::kF16, std::move(f16_bytes), K,
+                     out_rows);
+    }
+
+    Fail("unsupported F16 dense projection kind in " + name);
+    return {};
+  }
+
   /// Converts `int8row` embedding table [R, d] into Q8_0 rows in parallel.
   TensorRef Int8RowAsQ8(const std::string& name) {
     const FitqRecord* rec = Need(name);
@@ -522,8 +594,8 @@ struct Binder {
     std::iota(q_idx.begin(), q_idx.end(), 0U);
     std::vector<std::uint32_t> k_idx(k_blocks);
     std::iota(k_idx.begin(), k_idx.end(), q_blocks);
-    l.indexer_q = DenseAsQ8(p + "indexer.index_qk_proj.weight", q_idx, 128U);
-    l.indexer_k = DenseAsQ8(p + "indexer.index_qk_proj.weight", k_idx, 128U);
+    l.indexer_q = DenseAsF16(p + "indexer.index_qk_proj.weight", q_idx, 128U);
+    l.indexer_k = DenseAsF16(p + "indexer.index_qk_proj.weight", k_idx, 128U);
     l.indexer_q_norm = ExactFloat(p + "indexer.q_layernorm.weight", 1.0F);
     l.indexer_k_norm = ExactFloat(p + "indexer.k_layernorm.weight", 1.0F);
   }

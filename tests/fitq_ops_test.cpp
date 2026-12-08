@@ -289,32 +289,151 @@ int main() {
   const double rel_pref16_d = max_rel(got_down, ref_down);
   std::printf("[PREF16 ] gate_rel=%.6f down_rel=%.6f\n", rel_pref16_g,
               rel_pref16_d);
-  (void)hipFree(d_gate_half);
-
-  // 4. Test Grouped Decode kernels (DFlash2 verify / multi-session)
-  std::vector<std::uint32_t> exp_counts(E, 0U);
-  for (std::uint32_t e = 0; e < E; ++e)
-    exp_counts[e] = static_cast<std::uint32_t>(by_e[e].size());
-  std::uint32_t* d_counts = DeviceUpload(exp_counts);
-  (void)hipMemset(d_gate, 0, slots * I * 4);
-  (void)hipMemset(d_down, 0, slots * D * 4);
-  if (!rocm::FitqBuildDecodeGroups(d_bounds, d_counts, E, sc, nullptr) ||
-      !rocm::FitqMoeGateUpSwiGluDecodeGrouped(d_gu, d_x, d_rtok, d_rslot, d_gate,
-                                              n_tok, used, sc, nullptr) ||
-      !rocm::FitqMoeDownDecodeGrouped(d_dn, d_gate, d_ids, d_rslot, d_down,
-                                      n_tok, used, sc, nullptr) ||
+  // 3b. Test Bucketed <Code, W> Prefill with F16 intermediate + F16 output (256-row down + half4 stores)
+  rocm::FitqCodeBuckets buckets{};
+  std::vector<std::int32_t> bucket_tiles;
+  for (int c = 0; c < 7; ++c) {
+    buckets.offset[c] = static_cast<std::uint32_t>(bucket_tiles.size());
+    for (std::uint32_t e = 0; e < E; ++e) {
+      if (gu.descs[e].code != static_cast<std::uint8_t>(c))
+        continue;
+      const std::uint32_t cnt = static_cast<std::uint32_t>(by_e[e].size());
+      for (std::uint32_t j = 0; j * rocm::kFitqPrefillTileRows < cnt; ++j)
+        bucket_tiles.push_back(static_cast<std::int32_t>(e | (j << 16)));
+    }
+    buckets.count[c] =
+        static_cast<std::uint32_t>(bucket_tiles.size()) - buckets.offset[c];
+  }
+  std::int32_t* d_btiles = DeviceUpload(bucket_tiles);
+  __half* d_down_half = nullptr;
+  (void)hipMalloc(&d_down_half, slots * D * sizeof(__half));
+  (void)hipMemset(d_gate_half, 0, slots * I * sizeof(__half));
+  (void)hipMemset(d_down_half, 0, slots * D * sizeof(__half));
+  if (!rocm::FitqMoeGateUpSwiGluPrefill(
+          d_gu, d_x_half, d_btiles, static_cast<std::uint32_t>(bucket_tiles.size()),
+          d_bounds, d_rtok, d_rslot, nullptr, n_tok, sc, nullptr, nullptr,
+          d_gate_half, &buckets) ||
+      !rocm::FitqMoeDownPrefillHalf(
+          d_dn, d_gate_half, d_ids, d_btiles,
+          static_cast<std::uint32_t>(bucket_tiles.size()), d_bounds, d_rslot,
+          nullptr, d_down_half, slots, sc, nullptr, nullptr, &buckets) ||
       hipDeviceSynchronize() != hipSuccess) {
-    std::fprintf(stderr, "FAIL grouped decode launch\n");
+    std::fprintf(stderr, "FAIL bucketed prefill-f16 launch\n");
     return 1;
   }
-  (void)hipFree(d_counts);
+  (void)hipMemcpy(got_gate_h.data(), d_gate_half,
+                  got_gate_h.size() * sizeof(__half), hipMemcpyDeviceToHost);
+  for (std::size_t i = 0; i < got_gate.size(); ++i)
+    got_gate[i] = __half2float(got_gate_h[i]);
+  std::vector<__half> got_down_h(slots * D);
+  (void)hipMemcpy(got_down_h.data(), d_down_half,
+                  got_down_h.size() * sizeof(__half), hipMemcpyDeviceToHost);
+  for (std::size_t i = 0; i < got_down.size(); ++i)
+    got_down[i] = __half2float(got_down_h[i]);
+  const double rel_bkt_g = max_rel(got_gate, ref_gate);
+  const double rel_bkt_d = max_rel(got_down, ref_down);
+  std::printf("[BKT-F16] gate_rel=%.6f down_rel=%.6f\n", rel_bkt_g, rel_bkt_d);
+  (void)hipFree(d_btiles);
+  (void)hipFree(d_down_half);
+  (void)hipFree(d_gate_half);
+
+  // 4. Test Direct Grouped Decode kernels (m <= 8, replaces CompactRoutes)
+  (void)hipMemset(d_gate, 0, slots * I * 4);
+  (void)hipMemset(d_down, 0, slots * D * 4);
+  if (!rocm::FitqBuildDecodeGroupsDirect(d_ids, slots, used, E, 8U, d_rtok,
+                                         d_rslot, sc, nullptr) ||
+      !rocm::FitqMoeGateUpSwiGluDecodeGrouped(d_gu, d_x, d_rtok, d_rslot, d_gate,
+                                              n_tok, used, sc, nullptr, nullptr,
+                                              8U) ||
+      !rocm::FitqMoeDownDecodeGrouped(d_dn, d_gate, d_ids, d_rslot, d_down,
+                                      n_tok, used, sc, nullptr, nullptr, 8U) ||
+      hipDeviceSynchronize() != hipSuccess) {
+    std::fprintf(stderr, "FAIL direct grouped decode launch\n");
+    return 1;
+  }
   (void)hipMemcpy(got_gate.data(), d_gate, got_gate.size() * 4,
                   hipMemcpyDeviceToHost);
   (void)hipMemcpy(got_down.data(), d_down, got_down.size() * 4,
                   hipMemcpyDeviceToHost);
   const double rel_grp_g = max_rel(got_gate, ref_gate);
   const double rel_grp_d = max_rel(got_down, ref_down);
-  std::printf("[GRP-DEC] gate_rel=%.6f down_rel=%.6f\n", rel_grp_g, rel_grp_d);
+  std::printf("[GRP-8  ] gate_rel=%.6f down_rel=%.6f\n", rel_grp_g, rel_grp_d);
+
+  // 5. Test K=2560 single-pass 640-thread rot_in=512 kernel parity
+  double rel_rot2560 = 0.0;
+  {
+    constexpr std::uint32_t K2 = 2560;
+    constexpr std::uint32_t R2 = 8;
+    std::vector<float> x2(R2 * K2);
+    for (float& v : x2) v = Uniform(rng, 1.5F);
+    std::vector<std::uint32_t> sig2(SignWords(K2));
+    for (auto& w : sig2) w = RngNext(rng);
+    float* d_x2 = DeviceUpload(x2);
+    std::uint32_t* d_sig2 = DeviceUpload(sig2);
+    std::int8_t* d_i8_2 = nullptr;
+    float* d_sc2 = nullptr;
+    std::int32_t* d_sm2 = nullptr;
+    (void)hipMalloc(&d_i8_2, R2 * K2);
+    (void)hipMalloc(&d_sc2, R2 * sizeof(float));
+    (void)hipMalloc(&d_sm2, R2 * sizeof(std::int32_t));
+    if (!rocm::FitqRotateQuantizeA8(d_x2, d_sig2, nullptr, R2, K2, 512U, d_i8_2,
+                                    d_sc2, d_sm2, nullptr) ||
+        hipDeviceSynchronize() != hipSuccess) {
+      std::fprintf(stderr, "FAIL rot512 k2560 launch\n");
+      return 1;
+    }
+    std::vector<std::int8_t> got_i8(R2 * K2);
+    std::vector<float> got_sc(R2);
+    std::vector<std::int32_t> got_sm(R2);
+    (void)hipMemcpy(got_i8.data(), d_i8_2, R2 * K2, hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_sc.data(), d_sc2, R2 * 4, hipMemcpyDeviceToHost);
+    (void)hipMemcpy(got_sm.data(), d_sm2, R2 * 4, hipMemcpyDeviceToHost);
+    // Reference CPU FWHT-512 + A8 quantize on row 0..R2-1
+    for (std::uint32_t r = 0; r < R2; ++r) {
+      std::vector<double> v(K2);
+      for (std::uint32_t c = 0; c < K2; ++c) {
+        const bool neg = ((sig2[c >> 5] >> (c & 31U)) & 1U) != 0U;
+        v[c] = neg ? -x2[r * K2 + c] : x2[r * K2 + c];
+      }
+      for (std::uint32_t base = 0; base < K2; base += 512U) {
+        for (std::uint32_t h = 1; h < 512U; h <<= 1) {
+          for (std::uint32_t i = 0; i < 512U; i += h << 1) {
+            for (std::uint32_t j = 0; j < h; ++j) {
+              const double a = v[base + i + j], b = v[base + i + j + h];
+              v[base + i + j] = a + b;
+              v[base + i + j + h] = a - b;
+            }
+          }
+        }
+      }
+      const double inv_s512 = 1.0 / std::sqrt(512.0);
+      double amax = 1e-8;
+      for (double& xval : v) {
+        xval *= inv_s512;
+        amax = std::max(amax, std::fabs(xval));
+      }
+      std::int32_t ref_sum = 0;
+      for (std::uint32_t c = 0; c < K2; ++c) {
+        int q = static_cast<int>(std::llround(v[c] * (127.0 / amax)));
+        q = std::max(-127, std::min(127, q));
+        ref_sum += q;
+        const double deq_ref = static_cast<double>(q) * (amax / 127.0);
+        const double deq_got = static_cast<double>(got_i8[r * K2 + c]) * got_sc[r];
+        rel_rot2560 = std::max(rel_rot2560, std::fabs(deq_got - deq_ref) / amax);
+      }
+      if (std::abs(got_sm[r] - ref_sum) > 4) {
+        std::fprintf(stderr, "FAIL rot512 k2560 sum mismatch row %u: got=%d ref=%d\n",
+                     r, got_sm[r], ref_sum);
+        return 1;
+      }
+    }
+    std::printf("[ROT2560] max_rel=%.6f\n", rel_rot2560);
+    (void)hipFree(d_x2);
+    (void)hipFree(d_sig2);
+    (void)hipFree(d_i8_2);
+    (void)hipFree(d_sc2);
+    (void)hipFree(d_sm2);
+  }
 
   SyntheticStack::FreeDevice(d_gu);
   SyntheticStack::FreeDevice(d_dn);
@@ -336,7 +455,9 @@ int main() {
   if (rel_dec_g > 1e-4 || rel_dec_d > 1e-4 ||
       rel_grp_g > 1e-4 || rel_grp_d > 1e-3 ||
       rel_pre_g > 1e-2 || rel_pre_d > 1e-2 ||
-      rel_pref16_g > 1e-2 || rel_pref16_d > 1e-2) {
+      rel_pref16_g > 1e-2 || rel_pref16_d > 1e-2 ||
+      rel_bkt_g > 1e-2 || rel_bkt_d > 1e-2 ||
+      rel_rot2560 > 1e-2) {
     std::fprintf(stderr, "FAIL accuracy exceeded tolerance\n");
     return 1;
   }

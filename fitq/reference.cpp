@@ -153,24 +153,33 @@ void UnrotateMatrixF64(const float* w_tilde, std::uint32_t N, std::uint32_t K,
     out[i] = static_cast<float>(buf[i]);
 }
 
-void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
-                          std::uint32_t N, std::uint32_t K,
-                          const std::uint32_t* sign_in, std::uint32_t rot_in,
-                          const std::uint32_t* sign_out, std::uint32_t rot_out,
-                          const std::vector<std::uint32_t>& row_blocks,
-                          std::uint32_t row_block_size,
-                          const std::vector<std::uint32_t>& col_blocks,
-                          std::uint32_t col_block_size,
-                          std::uint8_t* q8_out,
-                          const float* left_ablate_vec,
-                          float left_ablate_lam) {
+namespace {
+
+void WriteRowF16(const float* x, std::uint8_t* out, std::size_t cols) {
+  auto* dst = reinterpret_cast<std::uint16_t*>(out);
+  for (std::size_t i = 0; i < cols; ++i)
+    dst[i] = FloatToHalf(x[i]);
+}
+
+void UnrotatePlain8Impl(const std::uint8_t* u8, const std::uint16_t* s_row,
+                        std::uint32_t N, std::uint32_t K,
+                        const std::uint32_t* sign_in, std::uint32_t rot_in,
+                        const std::uint32_t* sign_out, std::uint32_t rot_out,
+                        const std::vector<std::uint32_t>& row_blocks,
+                        std::uint32_t row_block_size,
+                        const std::vector<std::uint32_t>& col_blocks,
+                        std::uint32_t col_block_size,
+                        std::uint8_t* dst_out, bool out_f16,
+                        const float* left_ablate_vec,
+                        float left_ablate_lam) {
   // Process in independent chunks of `chunk_rows = max(rot_out, 1)` rows so
   // each worker thread runs with tiny L2-resident buffers and zero giant N*K
   // temporary FP32 allocation (unless left-side Householder projection is
   // requested on this matrix, which couples all N rows per column).
   const std::uint32_t chunk_rows = rot_out > 1U ? rot_out : 16U;
   const std::uint32_t n_chunks = N / chunk_rows;
-  const std::size_t q8_row_bytes = (K / 32U) * 34U;
+  const std::size_t out_row_bytes =
+      out_f16 ? static_cast<std::size_t>(K) * 2U : (K / 32U) * 34U;
   const bool do_left_ablate =
       left_ablate_vec != nullptr && left_ablate_lam != 0.0F && row_blocks.empty();
 
@@ -306,7 +315,10 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
               PermuteVectorBlocks(perm_row.data(), src_row, K, col_blocks, col_block_size);
               quant_src = perm_row.data();
             }
-            QuantizeRowQ8_0(quant_src, q8_out + static_cast<std::size_t>(r) * q8_row_bytes, K);
+            if (out_f16)
+              WriteRowF16(quant_src, dst_out + static_cast<std::size_t>(r) * out_row_bytes, K);
+            else
+              QuantizeRowQ8_0(quant_src, dst_out + static_cast<std::size_t>(r) * out_row_bytes, K);
           }
         },
         row_workers);
@@ -386,7 +398,10 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
           PermuteVectorBlocks(perm_row.data(), src_row, K, col_blocks, col_block_size);
           quant_src = perm_row.data();
         }
-        QuantizeRowQ8_0(quant_src, q8_out + static_cast<std::size_t>(dst_r) * q8_row_bytes, K);
+        if (out_f16)
+          WriteRowF16(quant_src, dst_out + static_cast<std::size_t>(dst_r) * out_row_bytes, K);
+        else
+          QuantizeRowQ8_0(quant_src, dst_out + static_cast<std::size_t>(dst_r) * out_row_bytes, K);
       }
     }
   };
@@ -401,6 +416,40 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
     for (auto& th : threads)
       th.join();
   }
+}
+
+}  // namespace
+
+void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
+                          std::uint32_t N, std::uint32_t K,
+                          const std::uint32_t* sign_in, std::uint32_t rot_in,
+                          const std::uint32_t* sign_out, std::uint32_t rot_out,
+                          const std::vector<std::uint32_t>& row_blocks,
+                          std::uint32_t row_block_size,
+                          const std::vector<std::uint32_t>& col_blocks,
+                          std::uint32_t col_block_size,
+                          std::uint8_t* q8_out,
+                          const float* left_ablate_vec,
+                          float left_ablate_lam) {
+  UnrotatePlain8Impl(u8, s_row, N, K, sign_in, rot_in, sign_out, rot_out,
+                     row_blocks, row_block_size, col_blocks, col_block_size,
+                     q8_out, /*out_f16=*/false, left_ablate_vec,
+                     left_ablate_lam);
+}
+
+void UnrotatePlain8ToF16(const std::uint8_t* u8, const std::uint16_t* s_row,
+                         std::uint32_t N, std::uint32_t K,
+                         const std::uint32_t* sign_in, std::uint32_t rot_in,
+                         const std::uint32_t* sign_out, std::uint32_t rot_out,
+                         const std::vector<std::uint32_t>& row_blocks,
+                         std::uint32_t row_block_size,
+                         const std::vector<std::uint32_t>& col_blocks,
+                         std::uint32_t col_block_size,
+                         std::uint16_t* f16_out) {
+  UnrotatePlain8Impl(u8, s_row, N, K, sign_in, rot_in, sign_out, rot_out,
+                     row_blocks, row_block_size, col_blocks, col_block_size,
+                     reinterpret_cast<std::uint8_t*>(f16_out), /*out_f16=*/true,
+                     nullptr, 0.0F);
 }
 
 void ReferencePackedLinearA8(const FitqCodeInfo& ci,

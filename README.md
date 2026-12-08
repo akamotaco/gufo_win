@@ -22,12 +22,12 @@ Standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding nativ
 - **Weight binding & streaming (`flash_next/bind.{hpp,cpp}`, `flash_next/weight_source.{hpp,cpp}`)**:
   - Routed MoE experts (`52.8 GiB`, mixed `t3`–`t6`) stay natively packed in FITQ format on GPU and upload in ascending file-offset order with batched metadata transfers (cold load `~36.5 s`, bit-exact).
   - Sharded 128-part `int8row` PLE n-gram table (`48.3 GiB`) streams on demand through Gufo's `NgramTable::OpenCustom` row cache.
-  - Dense `plain8` projections (`3.95 GiB`) and `int8row` `embed_tokens` (`0.59 GiB`) unrotate & quantize in parallel to `Q8_0` during load (`~6.8 s`), reusing Gufo's fused dense/attention/GDN/HIP-graph kernels and enabling built-in **DFlash2** speculative decoding (`--speculative dflash2`).
+  - Dense `plain8` projections (`3.95 GiB`) and `int8row` `embed_tokens` (`0.59 GiB`) unrotate & quantize in parallel to `Q8_0` during load (`~6.8 s`), reusing Gufo's fused dense/attention/GDN/HIP-graph kernels and enabling built-in **DFlash2** speculative decoding (`--speculative dflash2`). Sparse-attention `indexer_q`/`indexer_k` projections bind directly to `F16` to enable Gufo's single-launch `IndexerDecodeFused` path.
   - Optional zero-runtime-overhead **load-time Householder abliteration (`GUFO_FITQ_ABLITERATE`)**: when pointed to a `QFNV` v1 vector file, bakes `(I - lam * v * v^T)` directly into FP32 `attn_out`/`ssm_out` weights prior to `Q8_0` quantization (`+2.4 s` load time, `0 B` extra VRAM, `0 ms` decode/prefill overhead, isolated prompt-cache identity).
 - **ROCm/HIP wave32 kernels (`fitq/rocm/fitq.{hpp,hip.cpp}`, `flash_next/stages.{hpp,cpp}`)**:
   - Coalesced 1-load-per-word half-wave `__shfl` tile loading across all 7 code types.
-  - **Prefill (`BN = 64`, `BK = 8`)**: RDNA3 matrix-core **`v_wmma_i32_16x16x16_iu8_w32`**, 512-thread split `gate`/`up` (`105 VGPR`, `0 B` scratch spill), 3-VGPR 1-tile software pipelining, FP16 `s.gate` intermediate buffer with zero-LDS register-only `rot_in = 128` quantization, and early `SharedExpert` side-stream overlap.
-  - **Decode & DFlash2 verify**: `v_dot4_i32_i8` (`__builtin_amdgcn_sudot4`) + DPP register `Wht128`, 4/2-way K-splits, device-side HIP-graph-safe grouped multi-token decode (`n_tokens >= 3`), 512-thread low-latency `rot_in = 512` quantizer (`rows <= 64`), and full `Stages::Linear` / `Stages::LinearGroup` support for `MoeBatch`.
+  - **Prefill (`BN = 64`, `BK = 16`)**: Host-bucketed `<Code, W>` specialized RDNA3 matrix-core **`v_wmma_i32_16x16x16_iu8_w32`** kernels (`gate_up` `83 VGPR`, 256-row `down` `71–76 VGPR`, `0 B` scratch spill), 1-tile software pipelining, FP16 `s.gate` intermediate buffer with zero-LDS register-only `rot_in = 128` quantization, vectorized `half4` epilogue stores, and early `SharedExpert` side-stream overlap.
+  - **Decode & DFlash2 verify**: `v_dot4_i32_i8` (`__builtin_amdgcn_sudot4`) + DPP register `Wht128`, 4/2-way K-splits, single-block device-side HIP-graph-safe `FitqBuildDecodeGroupsDirect` (`m <= 8` expert grouping with `m = 1, 2` unrolled fast paths and compact LDS), single-pass 640-thread `K = 2560` `rot_in = 512` quantizer (`28 VGPR`), and full `Stages::Linear` / `Stages::LinearGroup` support for `MoeBatch`.
 
 ## Measured Performance (Windows 11, `gfx1151` Strix Halo)
 
@@ -35,19 +35,19 @@ Target: `Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake` (+ converted `DFlash2-Q4_K_
 
 | Metric | AR | AR + DFlash2 (`Q4_K_M`) |
 | --- | ---: | ---: |
-| Model cold load time | **36.5 s** | **36.9 s** |
+| Model cold load time | **37.4 s** | **37.9 s** |
 | Resident VRAM (weights only / 262K ctx + DFlash2 + vision) | **60.6 GiB** | **74.6 GiB** (dedicated) |
-| `pp512` (`gufo bench`) | **1,205.7 tok/s** | **1,246.4 tok/s** |
-| `pp2048` (`gufo bench`) | **1,713.8 tok/s** | **1,693.1 tok/s** |
-| `pp4096` (`gufo bench`) | **1,768.5 tok/s** | — |
-| `tg128` / `tg256` (`gufo bench`) | **30.5 tok/s** | **151.3 tok/s** |
+| `pp512` (`gufo bench -r 3`) | **1,366.9 tok/s** | **1,349.8 tok/s** |
+| `pp2048` (`gufo bench -r 3`) | **1,752.8 tok/s** | **1,749.0 tok/s** |
+| `pp4096` (`gufo bench -r 3`) | **1,803.6 tok/s** | **1,794.3 tok/s** |
+| `tg128` / `tg256` (`gufo bench -r 3`) | **30.6 tok/s** | **156.0 tok/s** |
 | Real-world 75-case HTTP decode (`gufo eval --greedy`, 228,671 tokens) | — | **75.45 tok/s** (71.1% accept, 4.27 tok/round) |
 
-Prefill breakdown (`GUFO_FITQ_PROFILE=1`, `pp2048`, 48 layers): non-MoE `703.6 ms (57.8%)`, FITQ `gate_up+SwiGLU` `305.1 ms (25.1%)`, FITQ `down` `180.6 ms (14.8%)`, `rot_quant` + routing + epilogue `28.6 ms (2.3%)`.
+Prefill breakdown (`GUFO_FITQ_PROFILE=1`, `pp2048`, 48 layers): non-MoE `709.2 ms (60.1%)`, FITQ `gate_up+SwiGLU` `274.8 ms (23.3%)`, FITQ `down` `164.2 ms (13.9%)`, `rot_quant` + routing + epilogue `31.1 ms (2.6%)`.
 
 ## Quality Verification
 
-- **Operator parity (`tests/fitq_ops_test.cpp`)**: All 7 FITQ code types (`t2`–`t6`) verified on `gfx1151` against the CPU A8 reference (`fitq/reference.cpp`) for `[DECODE]`, `[GRP-DEC]`, `[PREFILL]`, and `[PREF16]` (`max_rel = 0.000000` decode, `< 0.0081` F16 prefill).
+- **Operator parity (`tests/fitq_ops_test.cpp`)**: All 7 FITQ code types (`t2`–`t6`) verified on `gfx1151` against the CPU A8 reference (`fitq/reference.cpp`) for `[DECODE]`, `[GRP-8]`, `[PREFILL]`, `[PREF16]`, `[BKT-F16]`, and `[ROT2560]` (`max_rel = 0.000000` decode/`ROT2560`, `< 0.0081` F16 prefill).
 - **AR vs DFlash2 greedy parity**: Bit-identical Korean multi-paragraph output across AR and `--speculative dflash2` at `temperature = 0`.
 - **Official `gufo eval --greedy` (75 pinned Antirez DS4 capability questions, `--think off`, `-c 32768`, FITQ 3.90bpw + DFlash2)**:
   - **Overall**: **`58 / 75` (`77.3%`)** — `0` execution errors, `0` length finishes, `228,671` completion tokens generated in 51.6 min (`75.45 tok/s` weighted decode throughput)

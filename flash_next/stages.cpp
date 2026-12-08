@@ -41,6 +41,12 @@ bool Fail(const StageContext& ctx, const char* msg) {
 
 class FitqStages final : public qx::Stages {
 public:
+  FitqStages() {
+    if (const char* env = std::getenv("GUFO_FITQ_PROFILE");
+        env != nullptr && env[0] != '\0' && env[0] != '0')
+      prof_enabled_ = true;
+  }
+
   ~FitqStages() override {
     if (prof_enabled_) {
       PrintProfile();
@@ -56,7 +62,7 @@ public:
   }
 
   [[nodiscard]] std::uint32_t Hooks() const override {
-    return qx::kNoStageHooks;
+    return prof_enabled_ ? qx::kNoDecodeGraphs : qx::kNoStageHooks;
   }
 
   [[nodiscard]] std::size_t ScratchBytes(const Limits& limits) const override {
@@ -92,9 +98,7 @@ public:
         *error = "FITQ pinned tile staging allocation failed";
       return false;
     }
-    if (const char* env = std::getenv("GUFO_FITQ_PROFILE");
-        env != nullptr && env[0] != '\0' && env[0] != '0') {
-      prof_enabled_ = true;
+    if (prof_enabled_) {
       for (auto& ev : ev_)
         (void)hipEventCreate(&ev);
       (void)hipEventCreate(&ev_prev_end_);
@@ -191,9 +195,12 @@ private:
     p.act_i8_bytes = std::max<std::size_t>(
         static_cast<std::size_t>(max_batch) * max_gate_k,
         static_cast<std::size_t>(max_slots) * max_down_k);
+    // Allocate 2x tile slots so gate_up and down can carry independent per-code
+    // bucket orderings in one contiguous H2D upload when their codes differ.
     p.max_tiles =
-        (max_slots + rocm::kFitqPrefillTileRows - 1U) / rocm::kFitqPrefillTileRows +
-        max_experts + 16U;
+        2U * ((max_slots + rocm::kFitqPrefillTileRows - 1U) /
+                  rocm::kFitqPrefillTileRows +
+              max_experts + 16U);
     std::size_t at = 0;
     const auto take = [&](std::size_t bytes) {
       const std::size_t start = at;
@@ -229,14 +236,15 @@ private:
       return false;
     const bool use_grouped =
         ctx.n_tokens >= 3U && routing.num_experts <= 512U &&
-        s.routed_bounds != nullptr && s.expert_counts != nullptr &&
         s.rows_token != nullptr && s.rows_slot != nullptr;
+    const std::uint32_t max_group =
+        (gate_fmt->stack.K <= 2560U && down_fmt->stack.K <= 2560U) ? 8U : 4U;
     if (use_grouped) {
-      ctx.defaults.CompactRoutes(ctx, routing);
-      if (!rocm::FitqBuildDecodeGroups(s.routed_bounds, s.expert_counts,
-                                       routing.num_experts, scratch_,
-                                       ctx.stream))
-        return Fail(ctx, "FITQ decode group build failed");
+      const std::uint32_t slots = ctx.n_tokens * routing.used;
+      if (!rocm::FitqBuildDecodeGroupsDirect(
+              routing.ids, slots, routing.used, routing.num_experts, max_group,
+              s.rows_token, s.rows_slot, scratch_, ctx.stream))
+        return Fail(ctx, "FITQ direct decode group build failed");
     }
     if (prof_enabled_)
       (void)hipEventRecord(ev_[1], ctx.stream);
@@ -244,7 +252,7 @@ private:
       if (!rocm::FitqMoeGateUpSwiGluDecodeGrouped(
               gate_fmt->stack, x, s.rows_token, s.rows_slot, s.gate,
               ctx.n_tokens, routing.used, scratch_, ctx.stream,
-              prof_enabled_ ? ev_[2] : nullptr))
+              prof_enabled_ ? ev_[2] : nullptr, max_group))
         return Fail(ctx, "FITQ grouped decode gate_up failed");
     } else {
       if (!rocm::FitqMoeGateUpSwiGluDecode(
@@ -259,7 +267,7 @@ private:
       if (!rocm::FitqMoeDownDecodeGrouped(
               down_fmt->stack, s.gate, routing.ids, s.rows_slot, s.down,
               ctx.n_tokens, routing.used, scratch_, ctx.stream,
-              prof_enabled_ ? ev_[4] : nullptr))
+              prof_enabled_ ? ev_[4] : nullptr, max_group))
         return Fail(ctx, "FITQ grouped decode down failed");
     } else {
       if (!rocm::FitqMoeDownDecode(
@@ -303,18 +311,81 @@ private:
     if (!ctx.defaults.WaitCounts(ctx))
       return false;
 
-    std::uint32_t n_tiles = 0;
-    for (std::uint32_t e = 0; e < routing.num_experts; ++e) {
-      const std::uint32_t cnt = routing.host_counts[e];
-      for (std::uint32_t j = 0; j * rocm::kFitqPrefillTileRows < cnt; ++j) {
-        if (n_tiles >= max_tiles_)
-          return Fail(ctx, "FITQ prefill tile map overflow");
-        pinned_tiles_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
+    auto build_buckets = [&](const std::vector<std::uint8_t>& codes,
+                             std::uint32_t base_off,
+                             rocm::FitqCodeBuckets* buckets,
+                             std::uint32_t* out_total) -> bool {
+      std::uint32_t cnt_per_code[7]{};
+      std::uint32_t total = 0;
+      for (std::uint32_t e = 0; e < routing.num_experts; ++e) {
+        const std::uint32_t cnt = routing.host_counts[e];
+        if (cnt == 0U)
+          continue;
+        const std::uint32_t nt =
+            (cnt + rocm::kFitqPrefillTileRows - 1U) / rocm::kFitqPrefillTileRows;
+        const std::uint8_t c = (e < codes.size() && codes[e] < 7U) ? codes[e] : 4U;
+        cnt_per_code[c] += nt;
+        total += nt;
       }
+      if (base_off + total > max_tiles_)
+        return false;
+      std::uint32_t cursor[7]{};
+      std::uint32_t acc = 0;
+      for (int c = 0; c < 7; ++c) {
+        buckets->offset[c] = acc;
+        buckets->count[c] = cnt_per_code[c];
+        cursor[c] = base_off + acc;
+        acc += cnt_per_code[c];
+      }
+      for (std::uint32_t e = 0; e < routing.num_experts; ++e) {
+        const std::uint32_t cnt = routing.host_counts[e];
+        if (cnt == 0U)
+          continue;
+        const std::uint8_t c = (e < codes.size() && codes[e] < 7U) ? codes[e] : 4U;
+        for (std::uint32_t j = 0; j * rocm::kFitqPrefillTileRows < cnt; ++j)
+          pinned_tiles_[cursor[c]++] = static_cast<std::int32_t>(e | (j << 16));
+      }
+      *out_total = total;
+      return true;
+    };
+
+    const bool have_codes =
+        gate_fmt->host_codes.size() >= routing.num_experts &&
+        down_fmt->host_codes.size() >= routing.num_experts;
+    rocm::FitqCodeBuckets gate_buckets{};
+    rocm::FitqCodeBuckets down_buckets{};
+    std::uint32_t n_tiles = 0;
+    std::uint32_t upload_tiles = 0;
+    std::uint32_t down_tile_off = 0;
+
+    if (have_codes) {
+      if (!build_buckets(gate_fmt->host_codes, 0U, &gate_buckets, &n_tiles))
+        return Fail(ctx, "FITQ prefill gate tile map overflow");
+      upload_tiles = n_tiles;
+      if (down_fmt->host_codes == gate_fmt->host_codes) {
+        down_buckets = gate_buckets;
+        down_tile_off = 0U;
+      } else {
+        std::uint32_t n_down = 0;
+        if (!build_buckets(down_fmt->host_codes, n_tiles, &down_buckets, &n_down))
+          return Fail(ctx, "FITQ prefill down tile map overflow");
+        down_tile_off = n_tiles;
+        upload_tiles = n_tiles + n_down;
+      }
+    } else {
+      for (std::uint32_t e = 0; e < routing.num_experts; ++e) {
+        const std::uint32_t cnt = routing.host_counts[e];
+        for (std::uint32_t j = 0; j * rocm::kFitqPrefillTileRows < cnt; ++j) {
+          if (n_tiles >= max_tiles_)
+            return Fail(ctx, "FITQ prefill tile map overflow");
+          pinned_tiles_[n_tiles++] = static_cast<std::int32_t>(e | (j << 16));
+        }
+      }
+      upload_tiles = n_tiles;
     }
-    if (n_tiles > 0 &&
+    if (upload_tiles > 0 &&
         hipMemcpyAsync(dev_tiles_, pinned_tiles_,
-                       static_cast<std::size_t>(n_tiles) * sizeof(std::int32_t),
+                       static_cast<std::size_t>(upload_tiles) * sizeof(std::int32_t),
                        hipMemcpyHostToDevice, ctx.stream) != hipSuccess)
       return Fail(ctx, "FITQ tile map upload failed");
 
@@ -330,17 +401,19 @@ private:
     if (!rocm::FitqMoeGateUpSwiGluPrefill(
             gate_fmt->stack, x_half, dev_tiles_, n_tiles, s.routed_bounds,
             s.rows_token, s.rows_slot, nullptr, ctx.n_tokens, scratch_,
-            ctx.stream, prof_enabled_ ? ev_[2] : nullptr, gate_half))
+            ctx.stream, prof_enabled_ ? ev_[2] : nullptr, gate_half,
+            have_codes ? &gate_buckets : nullptr))
       return Fail(ctx, "FITQ prefill gate_up failed");
     if (prof_enabled_)
       (void)hipEventRecord(ev_[3], ctx.stream);
 
     auto* down_half = reinterpret_cast<__half*>(s.down);
     if (!rocm::FitqMoeDownPrefillHalf(down_fmt->stack, gate_half, routing.ids,
-                                      dev_tiles_, n_tiles, s.routed_bounds,
-                                      s.rows_slot, nullptr, down_half, slots,
-                                      scratch_, ctx.stream,
-                                      prof_enabled_ ? ev_[4] : nullptr))
+                                      dev_tiles_ + down_tile_off, n_tiles,
+                                      s.routed_bounds, s.rows_slot, nullptr,
+                                      down_half, slots, scratch_, ctx.stream,
+                                      prof_enabled_ ? ev_[4] : nullptr,
+                                      have_codes ? &down_buckets : nullptr))
       return Fail(ctx, "FITQ prefill down failed");
     if (prof_enabled_)
       (void)hipEventRecord(ev_[5], ctx.stream);

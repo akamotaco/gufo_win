@@ -48,6 +48,19 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           const float* left_ablate_vec = nullptr,
                           float left_ablate_lam = 0.0F);
 
+/// Fast FP32 multithreaded unrotation of a `plain8` matrix directly into F16
+/// rows (with optional row/column block permutation; enables gufo's fused
+/// `IndexerDecodeFused` path for sparse-attention indexer projections).
+void UnrotatePlain8ToF16(const std::uint8_t* u8, const std::uint16_t* s_row,
+                         std::uint32_t N, std::uint32_t K,
+                         const std::uint32_t* sign_in, std::uint32_t rot_in,
+                         const std::uint32_t* sign_out, std::uint32_t rot_out,
+                         const std::vector<std::uint32_t>& row_blocks,
+                         std::uint32_t row_block_size,
+                         const std::vector<std::uint32_t>& col_blocks,
+                         std::uint32_t col_block_size,
+                         std::uint16_t* f16_out);
+
 /// Reference A8 linear (§9.2 / §9.3): y = R_out^-1(W~ * q_a8(R_in(x))).
 void ReferencePackedLinearA8(const FitqCodeInfo& ci,
                              const std::uint32_t* streams, double unit,
