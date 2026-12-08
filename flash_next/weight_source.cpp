@@ -186,7 +186,15 @@ public:
                     qx::UploadContext& up) override;
 
   [[nodiscard]] std::string Identity() const override {
-    return file_->Identity();
+    std::string id = file_->Identity();
+    if (const char* ab = std::getenv("GUFO_FITQ_ABLITERATE");
+        ab != nullptr && ab[0] != '\0') {
+      std::error_code ec;
+      const auto p = std::filesystem::path(ab);
+      const auto sz = std::filesystem::file_size(p, ec);
+      id += "+ab:" + p.filename().string() + ":" + std::to_string(ec ? 0ULL : sz);
+    }
+    return id;
   }
   [[nodiscard]] std::string ModelName() const override {
     return "Qwen3.8 Flash Next (FITQ)";

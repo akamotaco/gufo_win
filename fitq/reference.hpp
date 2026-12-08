@@ -34,7 +34,8 @@ void UnrotateMatrixF64(const float* w_tilde, std::uint32_t N, std::uint32_t K,
                        float* out);
 
 /// Fast FP32 multithreaded unrotation of a `plain8` matrix directly into Q8_0
-/// rows (with optional row/column block permutation for DeltaNet heads).
+/// rows (with optional row/column block permutation for DeltaNet heads and
+/// optional left-side Householder projection W <- (I - lam * v * v^T) * W).
 void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t N, std::uint32_t K,
                           const std::uint32_t* sign_in, std::uint32_t rot_in,
@@ -43,7 +44,9 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t row_block_size,
                           const std::vector<std::uint32_t>& col_blocks,
                           std::uint32_t col_block_size,
-                          std::uint8_t* q8_out);
+                          std::uint8_t* q8_out,
+                          const float* left_ablate_vec = nullptr,
+                          float left_ablate_lam = 0.0F);
 
 /// Reference A8 linear (§9.2 / §9.3): y = R_out^-1(W~ * q_a8(R_in(x))).
 void ReferencePackedLinearA8(const FitqCodeInfo& ci,

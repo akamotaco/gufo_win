@@ -23,6 +23,7 @@ Standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding nativ
   - Routed MoE experts (`52.8 GiB`, mixed `t3`–`t6`) stay natively packed in FITQ format on GPU and upload in ascending file-offset order with batched metadata transfers (cold load `~36.5 s`, bit-exact).
   - Sharded 128-part `int8row` PLE n-gram table (`48.3 GiB`) streams on demand through Gufo's `NgramTable::OpenCustom` row cache.
   - Dense `plain8` projections (`3.95 GiB`) and `int8row` `embed_tokens` (`0.59 GiB`) unrotate & quantize in parallel to `Q8_0` during load (`~6.8 s`), reusing Gufo's fused dense/attention/GDN/HIP-graph kernels and enabling built-in **DFlash2** speculative decoding (`--speculative dflash2`).
+  - Optional zero-runtime-overhead **load-time Householder abliteration (`GUFO_FITQ_ABLITERATE`)**: when pointed to a `QFNV` v1 vector file, bakes `(I - lam * v * v^T)` directly into FP32 `attn_out`/`ssm_out` weights prior to `Q8_0` quantization (`+2.4 s` load time, `0 B` extra VRAM, `0 ms` decode/prefill overhead, isolated prompt-cache identity).
 - **ROCm/HIP wave32 kernels (`fitq/rocm/fitq.{hpp,hip.cpp}`, `flash_next/stages.{hpp,cpp}`)**:
   - Coalesced 1-load-per-word half-wave `__shfl` tile loading across all 7 code types.
   - **Prefill (`BN = 64`, `BK = 8`)**: RDNA3 matrix-core **`v_wmma_i32_16x16x16_iu8_w32`**, 512-thread split `gate`/`up` (`105 VGPR`, `0 B` scratch spill), 3-VGPR 1-tile software pipelining, FP16 `s.gate` intermediate buffer with zero-LDS register-only `rot_in = 128` quantization, and early `SharedExpert` side-stream overlap.
@@ -77,6 +78,9 @@ gufo.exe serve llm -m path\to\Qwen3.8-Flash-Next-FITQ-3.90bpw `
   --speculative dflash2 `
   --dflash-model path\to\Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf `
   --think off
+
+# Optional: load-time QFNV Householder abliteration (0 runtime / VRAM overhead)
+$env:GUFO_FITQ_ABLITERATE = "path\to\qfn-4.05bpw-abliterate.bin"
 
 # Optional per-stage GPU & loader profiler (stderr)
 $env:GUFO_FITQ_PROFILE = "1"

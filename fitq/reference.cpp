@@ -161,17 +161,18 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
                           std::uint32_t row_block_size,
                           const std::vector<std::uint32_t>& col_blocks,
                           std::uint32_t col_block_size,
-                          std::uint8_t* q8_out) {
+                          std::uint8_t* q8_out,
+                          const float* left_ablate_vec,
+                          float left_ablate_lam) {
   // Process in independent chunks of `chunk_rows = max(rot_out, 1)` rows so
   // each worker thread runs with tiny L2-resident buffers and zero giant N*K
-  // temporary FP32 allocation!
+  // temporary FP32 allocation (unless left-side Householder projection is
+  // requested on this matrix, which couples all N rows per column).
   const std::uint32_t chunk_rows = rot_out > 1U ? rot_out : 16U;
   const std::uint32_t n_chunks = N / chunk_rows;
   const std::size_t q8_row_bytes = (K / 32U) * 34U;
-  const std::uint32_t out_rows =
-      row_blocks.empty() ? N
-                         : static_cast<std::uint32_t>(row_blocks.size()) *
-                               row_block_size;
+  const bool do_left_ablate =
+      left_ablate_vec != nullptr && left_ablate_lam != 0.0F && row_blocks.empty();
 
   // Map source row -> destination row (or UINT32_MAX if dropped by slice).
   std::vector<std::uint32_t> dst_of_src_row(N, UINT32_MAX);
@@ -186,10 +187,131 @@ void UnrotatePlain8ToQ8_0(const std::uint8_t* u8, const std::uint16_t* s_row,
         dst_of_src_row[src_base + i] = dst_base + i;
     }
   }
-  (void)out_rows;
 
   const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
   const unsigned workers = std::min<unsigned>(hw, std::max(1U, n_chunks));
+
+  if (do_left_ablate) {
+    // Full-matrix FP32 path for left-side Householder projection:
+    //   W' = (I - lam * v * v^T) * W  =>  W'[r, c] = W[r, c] - lam * v[r] * dot(v, W[:, c]).
+    std::vector<float> full(static_cast<std::size_t>(N) * K);
+    const float inv_sqrt_out =
+        rot_out > 1U ? static_cast<float>(1.0 / std::sqrt(static_cast<double>(rot_out)))
+                     : 1.0F;
+
+    auto run_parallel = [&](auto&& fn, unsigned n_threads) {
+      if (n_threads <= 1U) {
+        fn(0U);
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(n_threads);
+        for (unsigned w = 0; w < n_threads; ++w)
+          threads.emplace_back(fn, w);
+        for (auto& th : threads)
+          th.join();
+      }
+    };
+
+    // Pass 1: Unrotate into `full[N, K]`.
+    run_parallel(
+        [&](unsigned wid) {
+          for (std::uint32_t ch = wid; ch < n_chunks; ch += workers) {
+            const std::uint32_t r0 = ch * chunk_rows;
+            float* blk = full.data() + static_cast<std::size_t>(r0) * K;
+            for (std::uint32_t r = 0; r < chunk_rows; ++r) {
+              const std::uint32_t row = r0 + r;
+              const float sr = HalfToFloat(s_row[row]);
+              const std::uint8_t* src = u8 + static_cast<std::size_t>(row) * K;
+              float* dst = blk + static_cast<std::size_t>(r) * K;
+              for (std::uint32_t c = 0; c < K; ++c)
+                dst[c] = sr * static_cast<float>(static_cast<int>(src[c]) - 128);
+              if (rot_in > 1U) {
+                FwhtBlocks(dst, K, rot_in);
+                for (std::uint32_t c = 0; c < K; ++c) {
+                  if (SignBit(sign_in, c))
+                    dst[c] = -dst[c];
+                }
+              }
+            }
+            if (rot_out > 1U) {
+              for (std::uint32_t h = 1; h < rot_out; h <<= 1) {
+                const std::uint32_t step = h << 1;
+                for (std::uint32_t i = 0; i < rot_out; i += step) {
+                  for (std::uint32_t j = 0; j < h; ++j) {
+                    float* pa = blk + static_cast<std::size_t>(i + j) * K;
+                    float* pb = blk + static_cast<std::size_t>(i + j + h) * K;
+                    for (std::uint32_t c = 0; c < K; ++c) {
+                      const float a = pa[c];
+                      const float b = pb[c];
+                      pa[c] = a + b;
+                      pb[c] = a - b;
+                    }
+                  }
+                }
+              }
+              for (std::uint32_t r = 0; r < rot_out; ++r) {
+                const float s = SignBit(sign_out, r0 + r) ? -inv_sqrt_out : inv_sqrt_out;
+                float* row = blk + static_cast<std::size_t>(r) * K;
+                for (std::uint32_t c = 0; c < K; ++c)
+                  row[c] *= s;
+              }
+            }
+          }
+        },
+        workers);
+
+    // Pass 2: Cache-tiled left-side Householder projection across columns (64 cols/tile).
+    constexpr std::uint32_t kColTile = 64U;
+    const std::uint32_t n_ctiles = (K + kColTile - 1U) / kColTile;
+    const unsigned col_workers = std::min<unsigned>(hw, std::max(1U, n_ctiles));
+    run_parallel(
+        [&](unsigned wid) {
+          double dots[kColTile];
+          for (std::uint32_t ct = wid; ct < n_ctiles; ct += col_workers) {
+            const std::uint32_t c0 = ct * kColTile;
+            const std::uint32_t cn = std::min(kColTile, K - c0);
+            for (std::uint32_t j = 0; j < cn; ++j)
+              dots[j] = 0.0;
+            for (std::uint32_t r = 0; r < N; ++r) {
+              const double vr = static_cast<double>(left_ablate_vec[r]);
+              const float* row = full.data() + static_cast<std::size_t>(r) * K + c0;
+              for (std::uint32_t j = 0; j < cn; ++j)
+                dots[j] += vr * static_cast<double>(row[j]);
+            }
+            float scales[kColTile];
+            for (std::uint32_t j = 0; j < cn; ++j)
+              scales[j] = static_cast<float>(static_cast<double>(left_ablate_lam) * dots[j]);
+            for (std::uint32_t r = 0; r < N; ++r) {
+              const float vr = left_ablate_vec[r];
+              float* row = full.data() + static_cast<std::size_t>(r) * K + c0;
+              for (std::uint32_t j = 0; j < cn; ++j)
+                row[j] -= vr * scales[j];
+            }
+          }
+        },
+        col_workers);
+
+    // Pass 3: Optional column block permutation + Q8_0 quantization.
+    const unsigned row_workers = std::min<unsigned>(hw, std::max(1U, N));
+    run_parallel(
+        [&](unsigned wid) {
+          std::vector<float> perm_row(K);
+          const std::uint32_t per = (N + row_workers - 1U) / row_workers;
+          const std::uint32_t lo = wid * per;
+          const std::uint32_t hi = std::min(N, lo + per);
+          for (std::uint32_t r = lo; r < hi; ++r) {
+            const float* src_row = full.data() + static_cast<std::size_t>(r) * K;
+            const float* quant_src = src_row;
+            if (!col_blocks.empty()) {
+              PermuteVectorBlocks(perm_row.data(), src_row, K, col_blocks, col_block_size);
+              quant_src = perm_row.data();
+            }
+            QuantizeRowQ8_0(quant_src, q8_out + static_cast<std::size_t>(r) * q8_row_bytes, K);
+          }
+        },
+        row_workers);
+    return;
+  }
 
   auto worker = [&](unsigned wid) {
     std::vector<float> block(static_cast<std::size_t>(chunk_rows) * K);

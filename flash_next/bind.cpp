@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -48,10 +51,87 @@ void QuantizeRowQ8_0(const float* x, std::uint8_t* out, std::size_t cols) {
   }
 }
 
+struct AbliterateVectors {
+  bool enabled{false};
+  std::uint32_t layers{0};
+  std::uint32_t hidden{0};
+  std::vector<float> lam_attn;
+  std::vector<float> lam_moe;
+  std::vector<float> v_attn;  // [layers][hidden]
+  std::vector<float> v_moe;   // [layers][hidden]
+
+  const float* VecAttn(std::uint32_t il) const noexcept {
+    return (enabled && il < layers && lam_attn[il] != 0.0F)
+               ? (v_attn.data() + static_cast<std::size_t>(il) * hidden)
+               : nullptr;
+  }
+  float LamAttn(std::uint32_t il) const noexcept {
+    return (enabled && il < layers) ? lam_attn[il] : 0.0F;
+  }
+};
+
+bool LoadAbliterateIfSet(std::uint32_t num_layers, std::uint32_t hidden,
+                         AbliterateVectors* out, std::string* error) {
+  const char* path = std::getenv("GUFO_FITQ_ABLITERATE");
+  if (path == nullptr || path[0] == '\0')
+    return true;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_ABLITERATE: failed to open ") + path;
+    return false;
+  }
+  std::uint32_t hdr[4]{};
+  in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+  if (!in || std::memcmp(&hdr[0], "QFNV", 4) != 0 || hdr[1] != 1U ||
+      hdr[2] != num_layers || hdr[3] != hidden) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_ABLITERATE: invalid QFNV header in ") + path;
+    return false;
+  }
+  out->layers = num_layers;
+  out->hidden = hidden;
+  out->lam_attn.resize(num_layers);
+  out->lam_moe.resize(num_layers);
+  out->v_attn.resize(static_cast<std::size_t>(num_layers) * hidden);
+  out->v_moe.resize(static_cast<std::size_t>(num_layers) * hidden);
+  in.read(reinterpret_cast<char*>(out->lam_attn.data()),
+          static_cast<std::streamsize>(out->lam_attn.size() * sizeof(float)));
+  in.read(reinterpret_cast<char*>(out->lam_moe.data()),
+          static_cast<std::streamsize>(out->lam_moe.size() * sizeof(float)));
+  in.read(reinterpret_cast<char*>(out->v_attn.data()),
+          static_cast<std::streamsize>(out->v_attn.size() * sizeof(float)));
+  in.read(reinterpret_cast<char*>(out->v_moe.data()),
+          static_cast<std::streamsize>(out->v_moe.size() * sizeof(float)));
+  if (!in) {
+    if (error != nullptr)
+      *error = std::string("GUFO_FITQ_ABLITERATE: truncated file ") + path;
+    return false;
+  }
+  std::uint32_t n_attn = 0, n_moe = 0;
+  for (std::uint32_t i = 0; i < num_layers; ++i) {
+    if (out->lam_attn[i] != 0.0F) ++n_attn;
+    if (out->lam_moe[i] != 0.0F) ++n_moe;
+  }
+  if (n_moe > 0) {
+    std::fprintf(stderr,
+                 "[FITQ] WARNING: GUFO_FITQ_ABLITERATE file has %u non-zero "
+                 "lam_moe entries; load-time baking applies lam_attn only.\n",
+                 n_moe);
+  }
+  std::fprintf(stderr,
+               "[FITQ] Baking QFNV Householder abliteration into %u/%u "
+               "attention/SSM out_proj matrices from %s\n",
+               n_attn, num_layers, path);
+  out->enabled = true;
+  return true;
+}
+
 struct Binder {
   const FitqFile& file;
   HostTensors& host;
   std::string* error;
+  const AbliterateVectors* abliterate{nullptr};
   bool ok{true};
 
   void Fail(std::string message) {
@@ -180,12 +260,15 @@ struct Binder {
   }
 
   /// Converts a dense 2D matrix (`plain8`, `exact`, or `packed`) to Q8_0 rows
-  /// in original basis, with optional row/col block permutation.
+  /// in original basis, with optional row/col block permutation and optional
+  /// left-side Householder projection W <- (I - lam * v * v^T) * W.
   TensorRef DenseAsQ8(const std::string& name,
                       const std::vector<std::uint32_t>& row_blocks = {},
                       std::uint32_t row_block_size = 0,
                       const std::vector<std::uint32_t>& col_blocks = {},
-                      std::uint32_t col_block_size = 0) {
+                      std::uint32_t col_block_size = 0,
+                      const float* left_ablate_vec = nullptr,
+                      float left_ablate_lam = 0.0F) {
     const FitqRecord* rec = Need(name);
     if (rec == nullptr)
       return {};
@@ -227,7 +310,8 @@ struct Binder {
           u8.data(), reinterpret_cast<const std::uint16_t*>(srow_raw.data()), N,
           K, sig_in.empty() ? nullptr : sig_in.data(), rec->rot_in,
           sig_out.empty() ? nullptr : sig_out.data(), rec->rot_out, row_blocks,
-          row_block_size, col_blocks, col_block_size, q8_bytes.data());
+          row_block_size, col_blocks, col_block_size, q8_bytes.data(),
+          left_ablate_vec, left_ablate_lam);
       return HostRef(rec->name, core::GgmlType::kQ8_0, std::move(q8_bytes), K,
                      out_rows);
     }
@@ -420,11 +504,14 @@ struct Binder {
     return m;
   }
 
-  void Attention(const std::string& p, const Config& c, LayerWeights& l) {
+  void Attention(const std::string& p, const Config& c, std::uint32_t layer_idx,
+                 LayerWeights& l) {
     l.attn_q = DenseAsQ8(p + "q_proj.weight");
     l.attn_k = DenseAsQ8(p + "k_proj.weight");
     l.attn_v = DenseAsQ8(p + "v_proj.weight");
-    l.attn_out = DenseAsQ8(p + "o_proj.weight");
+    const float* av = abliterate != nullptr ? abliterate->VecAttn(layer_idx) : nullptr;
+    const float al = abliterate != nullptr ? abliterate->LamAttn(layer_idx) : 0.0F;
+    l.attn_out = DenseAsQ8(p + "o_proj.weight", {}, 0U, {}, 0U, av, al);
     l.attn_q_norm = ExactFloat(p + "q_norm.weight", 1.0F);
     l.attn_k_norm = ExactFloat(p + "k_norm.weight", 1.0F);
 
@@ -451,7 +538,8 @@ struct Binder {
     return perm;
   }
 
-  void DeltaNet(const std::string& p, const Config& c, LayerWeights& l) {
+  void DeltaNet(const std::string& p, const Config& c, std::uint32_t layer_idx,
+                LayerWeights& l) {
     const auto heads = ValueHeadOrder(c);
     if (c.ssm_head_dim != 128U || c.SsmKeyDim() % 128U != 0U) {
       Fail("gated DeltaNet head reorder needs 128-wide heads");
@@ -465,7 +553,9 @@ struct Binder {
 
     l.ssm_qkv = DenseAsQ8(p + "in_proj_qkv.weight", qkv, 128U);
     l.ssm_gate = DenseAsQ8(p + "in_proj_z.weight", heads, 128U);
-    l.ssm_out = DenseAsQ8(p + "out_proj.weight", {}, 0U, heads, 128U);
+    const float* av = abliterate != nullptr ? abliterate->VecAttn(layer_idx) : nullptr;
+    const float al = abliterate != nullptr ? abliterate->LamAttn(layer_idx) : 0.0F;
+    l.ssm_out = DenseAsQ8(p + "out_proj.weight", {}, 0U, heads, 128U, av, al);
 
     const auto per_head = [&](const std::string& name, bool exp_neg) {
       const FitqRecord* rec = Need(name);
@@ -671,7 +761,10 @@ std::optional<ModelWeights> BindTrunk(const FitqFile& file, HostTensors& host,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  Binder b{file, host, error_msg};
+  AbliterateVectors abliterate;
+  if (!LoadAbliterateIfSet(c.num_layers, c.hidden_size, &abliterate, error_msg))
+    return std::nullopt;
+  Binder b{file, host, error_msg, abliterate.enabled ? &abliterate : nullptr};
 
   // Derive language-model trunk prefix from meta.names.layers (strip "layers.").
   std::string trunk = file.Names().layers;
@@ -690,9 +783,9 @@ std::optional<ModelWeights> BindTrunk(const FitqFile& file, HostTensors& host,
     l.hc_attn = b.Mixer(p + "attn_hyper_connection", true);
     l.hc_ffn = b.Mixer(p + "mlp_hyper_connection", true);
     if (l.linear)
-      b.DeltaNet(p + "linear_attn.", c, l);
+      b.DeltaNet(p + "linear_attn.", c, i, l);
     else
-      b.Attention(p + "self_attn.", c, l);
+      b.Attention(p + "self_attn.", c, i, l);
     if (c.IsPleLayer(i))
       b.Ple(p + "ple.", l);
     b.Moe(p, c, l);
