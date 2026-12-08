@@ -184,6 +184,8 @@ int main() {
   (void)hipMalloc(&sc.act_i8, sc.act_i8_bytes);
   (void)hipMalloc(&sc.act_scale, sc.max_act_rows * sizeof(float));
   (void)hipMalloc(&sc.act_sum, sc.max_act_rows * sizeof(std::int32_t));
+  (void)hipMalloc(&sc.decode_groups, sc.max_act_rows * sizeof(std::uint64_t));
+  (void)hipMalloc(&sc.decode_num_groups, sizeof(std::uint32_t));
 
   // 1. Test Decode kernels
   if (!rocm::FitqMoeGateUpSwiGluDecode(d_gu, d_x, d_ids, d_gate, n_tok, used,
@@ -259,6 +261,61 @@ int main() {
   const double rel_pre_d = max_rel(got_down, ref_down);
   std::printf("[PREFILL] gate_rel=%.6f down_rel=%.6f\n", rel_pre_g, rel_pre_d);
 
+  // 3. Test Prefill compacted kernels with F16 intermediate gate buffer
+  __half* d_gate_half = nullptr;
+  (void)hipMalloc(&d_gate_half, slots * I * sizeof(__half));
+  (void)hipMemset(d_gate_half, 0, slots * I * sizeof(__half));
+  (void)hipMemset(d_down, 0, slots * D * 4);
+  if (!rocm::FitqMoeGateUpSwiGluPrefill(
+          d_gu, d_x_half, d_tiles, static_cast<std::uint32_t>(tiles.size()),
+          d_bounds, d_rtok, d_rslot, nullptr, n_tok, sc, nullptr, nullptr,
+          d_gate_half) ||
+      !rocm::FitqMoeDownPrefillHalf(
+          d_dn, d_gate_half, d_ids, d_tiles,
+          static_cast<std::uint32_t>(tiles.size()), d_bounds, d_rslot, d_down,
+          nullptr, slots, sc, nullptr) ||
+      hipDeviceSynchronize() != hipSuccess) {
+    std::fprintf(stderr, "FAIL prefill-f16 launch\n");
+    return 1;
+  }
+  std::vector<__half> got_gate_h(slots * I);
+  (void)hipMemcpy(got_gate_h.data(), d_gate_half,
+                  got_gate_h.size() * sizeof(__half), hipMemcpyDeviceToHost);
+  for (std::size_t i = 0; i < got_gate.size(); ++i)
+    got_gate[i] = __half2float(got_gate_h[i]);
+  (void)hipMemcpy(got_down.data(), d_down, got_down.size() * 4,
+                  hipMemcpyDeviceToHost);
+  const double rel_pref16_g = max_rel(got_gate, ref_gate);
+  const double rel_pref16_d = max_rel(got_down, ref_down);
+  std::printf("[PREF16 ] gate_rel=%.6f down_rel=%.6f\n", rel_pref16_g,
+              rel_pref16_d);
+  (void)hipFree(d_gate_half);
+
+  // 4. Test Grouped Decode kernels (DFlash2 verify / multi-session)
+  std::vector<std::uint32_t> exp_counts(E, 0U);
+  for (std::uint32_t e = 0; e < E; ++e)
+    exp_counts[e] = static_cast<std::uint32_t>(by_e[e].size());
+  std::uint32_t* d_counts = DeviceUpload(exp_counts);
+  (void)hipMemset(d_gate, 0, slots * I * 4);
+  (void)hipMemset(d_down, 0, slots * D * 4);
+  if (!rocm::FitqBuildDecodeGroups(d_bounds, d_counts, E, sc, nullptr) ||
+      !rocm::FitqMoeGateUpSwiGluDecodeGrouped(d_gu, d_x, d_rtok, d_rslot, d_gate,
+                                              n_tok, used, sc, nullptr) ||
+      !rocm::FitqMoeDownDecodeGrouped(d_dn, d_gate, d_ids, d_rslot, d_down,
+                                      n_tok, used, sc, nullptr) ||
+      hipDeviceSynchronize() != hipSuccess) {
+    std::fprintf(stderr, "FAIL grouped decode launch\n");
+    return 1;
+  }
+  (void)hipFree(d_counts);
+  (void)hipMemcpy(got_gate.data(), d_gate, got_gate.size() * 4,
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(got_down.data(), d_down, got_down.size() * 4,
+                  hipMemcpyDeviceToHost);
+  const double rel_grp_g = max_rel(got_gate, ref_gate);
+  const double rel_grp_d = max_rel(got_down, ref_down);
+  std::printf("[GRP-DEC] gate_rel=%.6f down_rel=%.6f\n", rel_grp_g, rel_grp_d);
+
   SyntheticStack::FreeDevice(d_gu);
   SyntheticStack::FreeDevice(d_dn);
   (void)hipFree(d_x);
@@ -269,13 +326,17 @@ int main() {
   (void)hipFree(sc.act_i8);
   (void)hipFree(sc.act_scale);
   (void)hipFree(sc.act_sum);
+  (void)hipFree(sc.decode_groups);
+  (void)hipFree(sc.decode_num_groups);
   (void)hipFree(d_bounds);
   (void)hipFree(d_rtok);
   (void)hipFree(d_rslot);
   (void)hipFree(d_tiles);
 
   if (rel_dec_g > 1e-4 || rel_dec_d > 1e-4 ||
-      rel_pre_g > 1e-2 || rel_pre_d > 1e-2) {
+      rel_grp_g > 1e-4 || rel_grp_d > 1e-3 ||
+      rel_pre_g > 1e-2 || rel_pre_d > 1e-2 ||
+      rel_pref16_g > 1e-2 || rel_pref16_d > 1e-2) {
     std::fprintf(stderr, "FAIL accuracy exceeded tolerance\n");
     return 1;
   }

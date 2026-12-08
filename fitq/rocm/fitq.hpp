@@ -35,11 +35,13 @@ struct FitqExpertStack {
   bool fused_gate_up{false};
 };
 
-/// Reusable device scratch for A8 rotated activations.
+/// Reusable device scratch for A8 rotated activations and decode expert groups.
 struct FitqScratch {
   std::int8_t* act_i8{nullptr};     // [max_act_rows][max_K]
   float* act_scale{nullptr};        // [max_act_rows]
   std::int32_t* act_sum{nullptr};   // [max_act_rows]
+  std::uint64_t* decode_groups{nullptr};  // [max_act_rows] packed {e | (m<<16), start}
+  std::uint32_t* decode_num_groups{nullptr};  // [1] active group count
   std::size_t act_i8_bytes{0};
   std::uint32_t max_act_rows{0};
 };
@@ -75,21 +77,48 @@ bool FitqMoeDownDecode(const FitqExpertStack& down, const float* x,
                        const FitqScratch& scratch, hipStream_t stream,
                        hipEvent_t ev_after_rot = nullptr);
 
-/// Prefill compacted `gate_up` + R_out^-1 + SwiGLU (`tile_rows = 16`).
+/// Builds device-side grouped decode worklist (groups of <= 4 slots sharing the
+/// same expert) from `CompactRoutes` `bounds` and unpadded `counts` with zero
+/// host sync (HIP graph safe).
+bool FitqBuildDecodeGroups(const std::int32_t* bounds,
+                           const std::uint32_t* counts,
+                           std::uint32_t num_experts,
+                           const FitqScratch& scratch, hipStream_t stream);
+
+/// Grouped multi-token decode/verify `gate_up` + R_out^-1 + SwiGLU.
+/// Shares loaded/decoded FITQ weight tiles across up to 4 tokens per expert.
+bool FitqMoeGateUpSwiGluDecodeGrouped(
+    const FitqExpertStack& gate_up, const float* x,
+    const std::int32_t* rows_token, const std::int32_t* rows_slot, float* out,
+    std::uint32_t n_tokens, std::uint32_t used, const FitqScratch& scratch,
+    hipStream_t stream, hipEvent_t ev_after_rot = nullptr);
+
+/// Grouped multi-token decode/verify `down` + R_out^-1.
+/// Shares loaded/decoded FITQ weight tiles across up to 4 slots per expert.
+bool FitqMoeDownDecodeGrouped(const FitqExpertStack& down, const float* x,
+                              const std::int32_t* ids,
+                              const std::int32_t* rows_slot, float* out,
+                              std::uint32_t n_tokens, std::uint32_t used,
+                              const FitqScratch& scratch, hipStream_t stream,
+                              hipEvent_t ev_after_rot = nullptr);
+
+/// Prefill compacted `gate_up` + R_out^-1 + SwiGLU (`tile_rows = 64`).
 /// `x_half`: [n_tokens, K] F16 (from `DefaultStages::HalfRows`).
 /// `tiles`: [n_tiles] entries `(expert | (tile_idx << 16))`.
+/// Writes `out_f32` and/or `out_f16` depending on which pointers are non-null.
 bool FitqMoeGateUpSwiGluPrefill(const FitqExpertStack& gate_up,
                                 const __half* x_half,
                                 const std::int32_t* tiles,
                                 std::uint32_t n_tiles,
                                 const std::int32_t* bounds,
                                 const std::int32_t* rows_token,
-                                const std::int32_t* rows_slot, float* out,
+                                const std::int32_t* rows_slot, float* out_f32,
                                 std::uint32_t n_tokens,
                                 const FitqScratch& scratch, hipStream_t stream,
-                                hipEvent_t ev_after_rot = nullptr);
+                                hipEvent_t ev_after_rot = nullptr,
+                                __half* out_f16 = nullptr);
 
-/// Prefill compacted `down` + R_out^-1 (`tile_rows = 16`).
+/// Prefill compacted `down` + R_out^-1 (`tile_rows = 64`).
 /// `x`: [slots, K] F32; `ids`: [slots]; `out`: [slots, N] F32 (or F16 if `out_f16 != nullptr`).
 bool FitqMoeDownPrefill(const FitqExpertStack& down, const float* x,
                         const std::int32_t* ids, const std::int32_t* tiles,
@@ -98,5 +127,15 @@ bool FitqMoeDownPrefill(const FitqExpertStack& down, const float* x,
                         __half* out_f16, std::uint32_t slots,
                         const FitqScratch& scratch, hipStream_t stream,
                         hipEvent_t ev_after_rot = nullptr);
+
+/// Same as `FitqMoeDownPrefill`, taking F16 intermediate activations `x_half`
+/// directly from `FitqMoeGateUpSwiGluPrefill(..., out_f16)` to halve DRAM traffic.
+bool FitqMoeDownPrefillHalf(const FitqExpertStack& down, const __half* x_half,
+                            const std::int32_t* ids, const std::int32_t* tiles,
+                            std::uint32_t n_tiles, const std::int32_t* bounds,
+                            const std::int32_t* rows_slot, float* out_f32,
+                            __half* out_f16, std::uint32_t slots,
+                            const FitqScratch& scratch, hipStream_t stream,
+                            hipEvent_t ev_after_rot = nullptr);
 
 }  // namespace gufo::ext::qwen38_flash_next_fitq::rocm

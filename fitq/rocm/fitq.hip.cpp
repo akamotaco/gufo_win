@@ -303,12 +303,22 @@ __device__ __forceinline__ float LoadInputF32(const __half* p, std::uint32_t i) 
   return __half2float(p[i]);
 }
 
+__device__ __forceinline__ float4 LoadVec4F32(const float* row, int idx4) {
+  return reinterpret_cast<const float4*>(row)[idx4];
+}
+__device__ __forceinline__ float4 LoadVec4F32(const __half* row, int idx4) {
+  const uint2 raw = reinterpret_cast<const uint2*>(row)[idx4];
+  const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+  const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+  return make_float4(a.x, a.y, b.x, b.y);
+}
+
 // ---- Kernel 1a: Fast register-only rot_in=128 A8 quantization (zero LDS!) ----
 // 4 waves (128 threads) per block, 1 wave per row. Supports K in {128..1024}
 // (multiples of 128), e.g., QFN down projection K=640 (5 blocks of 128).
-template <int MaxBlocks>
-__global__ __launch_bounds__(128) void FitqRotateQuantizeA8Rot128F32Kernel(
-    const float* __restrict__ x, const std::uint32_t* __restrict__ sign_in,
+template <typename InT, int MaxBlocks>
+__global__ __launch_bounds__(128) void FitqRotateQuantizeA8Rot128Kernel(
+    const InT* __restrict__ x, const std::uint32_t* __restrict__ sign_in,
     const std::int32_t* __restrict__ ids, std::uint32_t rows, std::uint32_t K,
     std::int8_t* __restrict__ act_i8, float* __restrict__ act_scale,
     std::int32_t* __restrict__ act_sum) {
@@ -319,8 +329,7 @@ __global__ __launch_bounds__(128) void FitqRotateQuantizeA8Rot128F32Kernel(
     return;
 
   const std::uint32_t n_blocks = K >> 7;
-  const float4* x_row4 = reinterpret_cast<const float4*>(
-      x + static_cast<std::size_t>(row) * K);
+  const InT* x_row = x + static_cast<std::size_t>(row) * K;
   const std::uint32_t sig_stride = (K + 31U) >> 5;
   const std::uint32_t sig_idx =
       (ids != nullptr) ? static_cast<std::uint32_t>(ids[row]) : 0U;
@@ -333,7 +342,7 @@ __global__ __launch_bounds__(128) void FitqRotateQuantizeA8Rot128F32Kernel(
 #pragma unroll
   for (int b = 0; b < MaxBlocks; ++b) {
     if (static_cast<std::uint32_t>(b) < n_blocks) {
-      const float4 f = x_row4[b * 32 + lane];
+      const float4 f = LoadVec4F32(x_row, b * 32 + lane);
       const std::uint32_t col0 =
           static_cast<std::uint32_t>(b) * 128U + static_cast<std::uint32_t>(lane) * 4U;
       const std::uint32_t sw = sig[col0 >> 5];
@@ -387,7 +396,133 @@ __global__ __launch_bounds__(128) void FitqRotateQuantizeA8Rot128F32Kernel(
   }
 }
 
-// ---- Kernel 1b: General Input Hadamard rotation + dynamic A8 quantization ----
+// ---- Kernel 1b: Fast 512-thread rot_in=512 A8 quantization ----
+// 16 waves (512 threads) per row, processing 4 blocks of 512 in parallel with
+// vectorized 128-bit input loads and 32-bit packed int8 output stores.
+template <typename InT>
+__global__ __launch_bounds__(512) void FitqRotateQuantizeA8Rot512Kernel(
+    const InT* __restrict__ x, const std::uint32_t* __restrict__ sign_in,
+    const std::int32_t* __restrict__ ids, std::uint32_t K,
+    std::int8_t* __restrict__ act_i8, float* __restrict__ act_scale,
+    std::int32_t* __restrict__ act_sum) {
+  const std::uint32_t row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int blk4 = tid >> 7;
+  const int ltid = tid & 127;
+
+  const InT* x_row = x + static_cast<std::size_t>(row) * K;
+  const std::uint32_t sig_stride = (K + 31U) >> 5;
+  const std::uint32_t sig_idx =
+      (ids != nullptr) ? static_cast<std::uint32_t>(ids[row]) : 0U;
+  const std::uint32_t* sig =
+      sign_in + static_cast<std::size_t>(sig_idx) * sig_stride;
+
+  __shared__ float s_x[4096];
+  __shared__ float s_max[16];
+  __shared__ std::int32_t s_sum[16];
+
+  const float inv_sqrt = 1.0F / sqrtf(512.0F);
+  float local_max = 0.0F;
+  for (std::uint32_t base = 0; base < K; base += 2048U) {
+    const std::uint32_t b512 = base + static_cast<std::uint32_t>(blk4) * 512U;
+    if (b512 < K) {
+      const std::uint32_t col0 = b512 + static_cast<std::uint32_t>(ltid) * 4U;
+      const float4 f = LoadVec4F32(x_row, static_cast<int>(col0 >> 2));
+      const std::uint32_t sw = sig[col0 >> 5];
+      const std::uint32_t sb = col0 & 31U;
+      float v[4];
+      v[0] = ((sw >> (sb + 0U)) & 1U) ? -f.x : f.x;
+      v[1] = ((sw >> (sb + 1U)) & 1U) ? -f.y : f.y;
+      v[2] = ((sw >> (sb + 2U)) & 1U) ? -f.z : f.z;
+      v[3] = ((sw >> (sb + 3U)) & 1U) ? -f.w : f.w;
+      Wht128(v);
+      reinterpret_cast<float4*>(s_x)[col0 >> 2] =
+          make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __syncthreads();
+    float o0 = 0.0F, o1 = 0.0F, o2 = 0.0F, o3 = 0.0F;
+    if (b512 < K) {
+      const float p0 = s_x[b512 + ltid + 0];
+      const float p1 = s_x[b512 + ltid + 128];
+      const float p2 = s_x[b512 + ltid + 256];
+      const float p3 = s_x[b512 + ltid + 384];
+      const float b0 = p0 + p1;
+      const float b1 = p0 - p1;
+      const float b2 = p2 + p3;
+      const float b3 = p2 - p3;
+      o0 = (b0 + b2) * inv_sqrt;
+      o1 = (b1 + b3) * inv_sqrt;
+      o2 = (b0 - b2) * inv_sqrt;
+      o3 = (b1 - b3) * inv_sqrt;
+      local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(o0), fabsf(o1)),
+                                         fmaxf(fabsf(o2), fabsf(o3))));
+    }
+    __syncthreads();
+    if (b512 < K) {
+      s_x[b512 + ltid + 0] = o0;
+      s_x[b512 + ltid + 128] = o1;
+      s_x[b512 + ltid + 256] = o2;
+      s_x[b512 + ltid + 384] = o3;
+    }
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    local_max = fmaxf(local_max, __shfl_xor(local_max, off, 32));
+  if (lane == 0)
+    s_max[wave] = local_max;
+  __syncthreads();
+  if (wave == 0) {
+    float wm = (lane < 16) ? s_max[lane] : 0.0F;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1)
+      wm = fmaxf(wm, __shfl_xor(wm, off, 32));
+    if (lane == 0)
+      s_max[0] = fmaxf(wm, 1e-8F);
+  }
+  __syncthreads();
+  const float amax = s_max[0];
+  const float inv_s = 127.0F / amax;
+
+  auto* dst_u32 = reinterpret_cast<std::uint32_t*>(
+      act_i8 + static_cast<std::size_t>(row) * K);
+  const std::uint32_t k_words = K >> 2;
+  std::int32_t local_sum = 0;
+  for (std::uint32_t col4 = static_cast<std::uint32_t>(tid); col4 < k_words;
+       col4 += 512U) {
+    const float4 qv = reinterpret_cast<const float4*>(s_x)[col4];
+    int q0 = max(-127, min(127, __float2int_rn(qv.x * inv_s)));
+    int q1 = max(-127, min(127, __float2int_rn(qv.y * inv_s)));
+    int q2 = max(-127, min(127, __float2int_rn(qv.z * inv_s)));
+    int q3 = max(-127, min(127, __float2int_rn(qv.w * inv_s)));
+    local_sum += q0 + q1 + q2 + q3;
+    dst_u32[col4] =
+        static_cast<std::uint32_t>(static_cast<std::uint8_t>(q0)) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q1)) << 8) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q2)) << 16) |
+        (static_cast<std::uint32_t>(static_cast<std::uint8_t>(q3)) << 24);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    local_sum += __shfl_xor(local_sum, off, 32);
+  if (lane == 0)
+    s_sum[wave] = local_sum;
+  __syncthreads();
+  if (wave == 0) {
+    std::int32_t ws = (lane < 16) ? s_sum[lane] : 0;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1)
+      ws += __shfl_xor(ws, off, 32);
+    if (lane == 0) {
+      act_scale[row] = amax / 127.0F;
+      act_sum[row] = ws;
+    }
+  }
+}
+
+// ---- Kernel 1c: General Input Hadamard rotation + dynamic A8 quantization ----
 // One block (128 threads = 4 waves) per row. Supports K up to 4096 and
 // rot_in in {1, 64, 128, 256, 512, 1024, 2048, 4096}.
 template <typename InT>
@@ -757,6 +892,290 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeKernel(
   }
 }
 
+// ---- Kernel 2b/3b: Grouped multi-token Decode (DFlash2 verify / multi-session) ----
+// Groups up to 4 slots sharing the same expert so each 16x16 FITQ weight tile
+// is loaded from DRAM and trellis-decoded ONCE per group instead of per slot.
+// 100% device-side with static grid dimensions (HIP graph capture safe).
+
+__global__ __launch_bounds__(512) void FitqBuildDecodeGroupsKernel(
+    const std::int32_t* __restrict__ bounds,
+    const std::uint32_t* __restrict__ counts, std::uint32_t num_experts,
+    uint2* __restrict__ groups, std::uint32_t* __restrict__ num_groups) {
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  __shared__ std::uint32_t s_wave_tot[16];
+
+  std::uint32_t b0 = 0U, cnt = 0U, ng = 0U;
+  if (static_cast<std::uint32_t>(tid) < num_experts) {
+    b0 = static_cast<std::uint32_t>(bounds[tid]);
+    cnt = counts[tid];
+    ng = (cnt + 3U) >> 2;
+  }
+
+  std::uint32_t scan = ng;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    const std::uint32_t up = __shfl_up(scan, off, 32);
+    if (lane >= off)
+      scan += up;
+  }
+  if (lane == 31)
+    s_wave_tot[wave] = scan;
+  __syncthreads();
+
+  if (wave == 0) {
+    std::uint32_t wv = (lane < 16) ? s_wave_tot[lane] : 0U;
+#pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      const std::uint32_t up = __shfl_up(wv, off, 32);
+      if (lane >= off)
+        wv += up;
+    }
+    if (lane < 16)
+      s_wave_tot[lane] = wv;
+  }
+  __syncthreads();
+
+  const std::uint32_t wave_off = (wave > 0) ? s_wave_tot[wave - 1] : 0U;
+  const std::uint32_t excl = wave_off + scan - ng;
+  if (tid == 511)
+    *num_groups = s_wave_tot[15];
+
+  for (std::uint32_t k = 0; k < ng; ++k) {
+    const std::uint32_t off = k * 4U;
+    const std::uint32_t m = min(4U, cnt - off);
+    groups[excl + k] =
+        make_uint2(static_cast<std::uint32_t>(tid) | (m << 16), b0 + off);
+  }
+}
+
+template <int Code, int W>
+__device__ __forceinline__ void AccumulateRowGrouped(
+    const std::uint32_t* __restrict__ expert_streams,
+    const std::uint32_t s_a[4][1024], int m, std::uint32_t ti, int r,
+    int half_base, std::uint32_t nt_k, std::uint32_t tj_start,
+    std::uint32_t tj_stride, std::int32_t acc[4]) {
+  acc[0] = 0;
+  acc[1] = 0;
+  acc[2] = 0;
+  acc[3] = 0;
+  const std::uint64_t row_tile_base = static_cast<std::uint64_t>(ti) * nt_k;
+  for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
+    const std::uint32_t* tw =
+        expert_streams + (row_tile_base + tj) * static_cast<std::uint64_t>(W);
+    std::uint32_t q[4];
+    DecodeTileRowS8<Code>(tw, r, half_base, q);
+    const std::uint32_t aoff = tj * 4U;
+    for (int i = 0; i < m; ++i) {
+      const std::uint32_t* a = s_a[i] + aoff;
+      acc[i] = Sdot4(q[0], a[0], acc[i]);
+      acc[i] = Sdot4(q[1], a[1], acc[i]);
+      acc[i] = Sdot4(q[2], a[2], acc[i]);
+      acc[i] = Sdot4(q[3], a[3], acc[i]);
+    }
+  }
+}
+
+__device__ __forceinline__ void DispatchAccumulateGrouped(
+    std::uint8_t code, const std::uint32_t* __restrict__ expert_streams,
+    const std::uint32_t s_a[4][1024], int m, std::uint32_t ti, int r,
+    int half_base, std::uint32_t nt_k, std::uint32_t tj_start,
+    std::uint32_t tj_stride, std::int32_t acc[4]) {
+  switch (code) {
+    case 4: AccumulateRowGrouped<4, 32>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    case 3: AccumulateRowGrouped<3, 28>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    case 2: AccumulateRowGrouped<2, 24>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    case 5: AccumulateRowGrouped<5, 40>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    case 0: AccumulateRowGrouped<0, 16>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    case 1: AccumulateRowGrouped<1, 20>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+    default: AccumulateRowGrouped<6, 48>(expert_streams, s_a, m, ti, r, half_base, nt_k, tj_start, tj_stride, acc); break;
+  }
+}
+
+// Grid: (half_n / 128, slots), Block: 512 threads (4 K-splits x 128 rows).
+__global__ __launch_bounds__(512) void FitqMoeGateUpSwiGluDecodeGroupedKernel(
+    FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
+    const uint2* __restrict__ groups, const std::uint32_t* __restrict__ num_groups,
+    const std::int32_t* __restrict__ rows_token,
+    const std::int32_t* __restrict__ rows_slot, float* __restrict__ out_gate) {
+  const std::uint32_t gidx = blockIdx.y;
+  if (gidx >= *num_groups)
+    return;
+  const std::uint32_t blk = blockIdx.x;
+  const int tid = threadIdx.x;
+  const uint2 grp = groups[gidx];
+  const std::uint32_t e = grp.x & 0xFFFFU;
+  const int m = static_cast<int>(grp.x >> 16);
+  const std::uint32_t start = grp.y;
+
+  const std::uint32_t half_n = st.N >> 1;
+  const std::uint32_t nt_k = st.K >> 4;
+  const std::uint32_t k_words = st.K >> 2;
+
+  __shared__ union {
+    std::uint32_t s_a[4][1024];  // 16 KB (up to 4 tokens x K=4096)
+    struct {
+      std::int32_t s_acc_g[512];
+      std::int32_t s_acc_u[512];
+      float s_g[128];
+      float s_u[128];
+    } ep;
+  } sh;
+
+  int toks[4];
+  int slts[4];
+  for (int i = 0; i < m; ++i) {
+    toks[i] = rows_token[start + i];
+    slts[i] = rows_slot[start + i];
+    const auto* a_src = reinterpret_cast<const std::uint32_t*>(
+        act_i8 + static_cast<std::size_t>(toks[i]) * st.K);
+    for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < k_words; j += 512U)
+      sh.s_a[i][j] = a_src[j];
+  }
+  __syncthreads();
+
+  const FitqExpertDesc d = st.descs[e];
+  const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int row_local = tid & 127;
+  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 7);
+  const std::uint32_t ti_g = blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
+  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
+  const int r_in_tile = row_local & 15;
+  const int half_base = tid & 16;
+
+  std::int32_t acc_g[4], acc_u[4];
+  DispatchAccumulateGrouped(d.code, e_streams, sh.s_a, m, ti_g, r_in_tile,
+                            half_base, nt_k, ks, 4U, acc_g);
+  DispatchAccumulateGrouped(d.code, e_streams, sh.s_a, m, ti_u, r_in_tile,
+                            half_base, nt_k, ks, 4U, acc_u);
+  __syncthreads();  // all threads done reading sh.s_a before reusing union
+
+  const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
+  const std::uint32_t* os_e =
+      st.out_signs != nullptr
+          ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
+          : nullptr;
+  const float sr_g = (tid < 128) ? __half2float(sr_e[blk * 128U + tid]) : 0.0F;
+  const float sr_u =
+      (tid < 128) ? __half2float(sr_e[half_n + blk * 128U + tid]) : 0.0F;
+
+  for (int i = 0; i < m; ++i) {
+    sh.ep.s_acc_g[tid] = acc_g[i];
+    sh.ep.s_acc_u[tid] = acc_u[i];
+    __syncthreads();
+    if (tid < 128) {
+      const float sc = act_scale[toks[i]] * d.unit;
+      const float c_term = d.c_shift * static_cast<float>(act_sum[toks[i]]);
+      const float tot_g = static_cast<float>(
+          sh.ep.s_acc_g[tid] + sh.ep.s_acc_g[tid + 128] +
+          sh.ep.s_acc_g[tid + 256] + sh.ep.s_acc_g[tid + 384]);
+      const float tot_u = static_cast<float>(
+          sh.ep.s_acc_u[tid] + sh.ep.s_acc_u[tid + 128] +
+          sh.ep.s_acc_u[tid + 256] + sh.ep.s_acc_u[tid + 384]);
+      sh.ep.s_g[tid] = (tot_g - c_term) * sc * sr_g;
+      sh.ep.s_u[tid] = (tot_u - c_term) * sc * sr_u;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      UnrotateOut128Wave(sh.ep.s_g, os_e, blk * 128U, st.rot_out, tid);
+    } else if (tid < 64) {
+      UnrotateOut128Wave(sh.ep.s_u, os_e, half_n + blk * 128U, st.rot_out,
+                         tid - 32);
+    }
+    __syncthreads();
+    if (tid < 128) {
+      const float g = sh.ep.s_g[tid];
+      const float u = sh.ep.s_u[tid];
+      const std::size_t idx =
+          static_cast<std::size_t>(slts[i]) * half_n + blk * 128U + tid;
+      out_gate[idx] = (g / (1.0F + expf(-g))) * u;
+    }
+    if (i + 1 < m)
+      __syncthreads();
+  }
+}
+
+// Grid: (N / 128, slots), Block: 256 threads (2 K-splits x 128 rows).
+__global__ __launch_bounds__(256) void FitqMoeDownDecodeGroupedKernel(
+    FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
+    const uint2* __restrict__ groups, const std::uint32_t* __restrict__ num_groups,
+    const std::int32_t* __restrict__ rows_slot, float* __restrict__ out) {
+  const std::uint32_t gidx = blockIdx.y;
+  if (gidx >= *num_groups)
+    return;
+  const std::uint32_t blk = blockIdx.x;
+  const int tid = threadIdx.x;
+  const uint2 grp = groups[gidx];
+  const std::uint32_t e = grp.x & 0xFFFFU;
+  const int m = static_cast<int>(grp.x >> 16);
+  const std::uint32_t start = grp.y;
+
+  const std::uint32_t nt_k = st.K >> 4;
+  const std::uint32_t k_words = st.K >> 2;
+
+  __shared__ union {
+    std::uint32_t s_a[4][1024];  // 16 KB (up to 4 slots x K=4096)
+    struct {
+      std::int32_t s_acc[256];
+      float s_y[128];
+    } ep;
+  } sh;
+
+  int slts[4];
+  for (int i = 0; i < m; ++i) {
+    slts[i] = rows_slot[start + i];
+    const auto* a_src = reinterpret_cast<const std::uint32_t*>(
+        act_i8 + static_cast<std::size_t>(slts[i]) * st.K);
+    for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < k_words; j += 256U)
+      sh.s_a[i][j] = a_src[j];
+  }
+  __syncthreads();
+
+  const FitqExpertDesc d = st.descs[e];
+  const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int row_local = tid & 127;
+  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 7);
+  const std::uint32_t ti = blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
+  const int r_in_tile = row_local & 15;
+  const int half_base = tid & 16;
+
+  std::int32_t acc[4];
+  DispatchAccumulateGrouped(d.code, e_streams, sh.s_a, m, ti, r_in_tile,
+                            half_base, nt_k, ks, 2U, acc);
+  __syncthreads();
+
+  const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
+  const std::uint32_t* os_e =
+      st.out_signs != nullptr
+          ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
+          : nullptr;
+  const float sr_v = (tid < 128) ? __half2float(sr_e[blk * 128U + tid]) : 0.0F;
+
+  for (int i = 0; i < m; ++i) {
+    sh.ep.s_acc[tid] = acc[i];
+    __syncthreads();
+    if (tid < 128) {
+      const float sc = act_scale[slts[i]] * d.unit;
+      const float c_term = d.c_shift * static_cast<float>(act_sum[slts[i]]);
+      const float tot = static_cast<float>(sh.ep.s_acc[tid] + sh.ep.s_acc[tid + 128]);
+      sh.ep.s_y[tid] = (tot - c_term) * sc * sr_v;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      UnrotateOut128Wave(sh.ep.s_y, os_e, blk * 128U, st.rot_out, tid);
+    }
+    __syncthreads();
+    if (tid < 128) {
+      out[static_cast<std::size_t>(slts[i]) * st.N + blk * 128U + tid] = sh.ep.s_y[tid];
+    }
+    if (i + 1 < m)
+      __syncthreads();
+  }
+}
+
 // ---- Prefill RDNA3 WMMA_I32_16x16x16_IU8 accumulators (BN = 64, BK = 8) ----
 
 constexpr std::uint32_t kPrefillBkTiles = 8U;  // 8 K-tiles = 128 cols per stage
@@ -965,51 +1384,10 @@ __device__ __forceinline__ void DecodeTileFromWords(
   }
 }
 
-/// Software-pipelined dual-tile gate+up WMMA step: prefetches dt+1 tile words
-/// into 3 VGPRs right before issuing dt's WmmaI8 ops to hide DRAM latency.
-__device__ __forceinline__ void DispatchWmmaGateUpChunk(
-    std::uint8_t code, std::uint32_t W,
-    const std::uint32_t* __restrict__ expert_streams,
-    const int32x4_t (&s_b)[kPrefillBkTiles][4][16], std::uint32_t ti_mine,
-    int sub_lane, int half_id, int half_base, std::uint32_t nt_k,
-    std::uint32_t tj0, std::uint32_t n_tj, int live_tok_tiles,
-    int32x8_t acc_g[4], int32x8_t acc_u[4]) {
-  const std::uint64_t row_base = static_cast<std::uint64_t>(ti_mine) * nt_k + tj0;
-  const std::uint64_t tile_stride = static_cast<std::uint64_t>(W);
-  TileWords cur =
-      LoadTileWords(code, expert_streams + row_base * tile_stride, sub_lane);
-#pragma clang loop unroll(disable)
-  for (std::uint32_t dt = 0; dt < n_tj; ++dt) {
-    std::uint32_t qm[4];
-    DecodeTileFromWords(code, cur, sub_lane, half_base, qm);
-    if (dt + 1U < n_tj) {
-      cur = LoadTileWords(
-          code, expert_streams + (row_base + dt + 1U) * tile_stride, sub_lane);
-    }
-    std::uint32_t qo[4];
-#pragma unroll
-    for (int k = 0; k < 4; ++k)
-      qo[k] = XorLane16U32(qm[k]);
-    int32x4_t ag, au;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      ag[k] = static_cast<int>(half_id == 0 ? qm[k] : qo[k]);
-      au[k] = static_cast<int>(half_id == 0 ? qo[k] : qm[k]);
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (j < live_tok_tiles) {
-        const int32x4_t b = s_b[dt][j][sub_lane];
-        acc_g[j] = WmmaI8(ag, b, acc_g[j]);
-        acc_u[j] = WmmaI8(au, b, acc_u[j]);
-      }
-    }
-    __builtin_amdgcn_sched_barrier(0);
-  }
-}
-
-/// Software-pipelined dual-K-tile down WMMA step: prefetches next K-tile pair
-/// into 3 VGPRs right before issuing dt's WmmaI8 ops.
+/// Software-pipelined dual-K-tile WMMA step (used by both gate_up and down):
+/// half-wave 0 decodes K-tile `dt`, half-wave 1 simultaneously decodes K-tile
+/// `dt + 1` (contiguous 256B stream), and prefetches the next pair into 3 VGPRs
+/// right before issuing dt's WmmaI8 ops.
 __device__ __forceinline__ void DispatchWmmaDownChunk(
     std::uint8_t code, std::uint32_t W,
     const std::uint32_t* __restrict__ expert_streams,
@@ -1057,19 +1435,24 @@ __device__ __forceinline__ void DispatchWmmaDownChunk(
 }
 
 // ---- Kernel 4: Prefill compacted gate_up + R_out^-1 + SwiGLU (BN=64 WMMA) ----
-// Grid: (half_n / 128, n_tiles), Block: 256 threads (8 waves = 8 row-tiles of 16).
-__global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
+// Grid: (half_n / 128, n_tiles), Block: 512 threads (8 gate waves + 8 up waves).
+// Splitting gate vs up across waves halves accumulator VGPRs (~105 VGPRs vs 208),
+// keeps every wave reading contiguous K-tile pairs, and runs 16-wave parallel WHT128.
+__global__ __launch_bounds__(512, 2) void FitqMoeGateUpSwiGluPrefillKernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
     const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
     const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ bounds,
     const std::int32_t* __restrict__ rows_token,
-    const std::int32_t* __restrict__ rows_slot, float* __restrict__ out) {
+    const std::int32_t* __restrict__ rows_slot, float* __restrict__ out_f32,
+    __half* __restrict__ out_f16) {
   const std::uint32_t blk = blockIdx.x;
   const std::int32_t tile_code = tiles[blockIdx.y];
   const std::uint32_t e = static_cast<std::uint32_t>(tile_code & 0xFFFF);
   const std::uint32_t t_idx = static_cast<std::uint32_t>(tile_code >> 16);
   const int tid = threadIdx.x;
   const int wave = tid >> 5;
+  const int is_up = wave >> 3;    // 0 = gate (waves 0..7), 1 = up (waves 8..15)
+  const int r_wave = wave & 7;    // 0..7 row-tile inside 128-row block
   const int lane = tid & 31;
   const int sub_lane = lane & 15;
   const int half_id = lane >> 4;
@@ -1144,17 +1527,13 @@ __global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
 
   const int live_tok_tiles = (m_rows + 15) >> 4;
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
-  const std::uint32_t ti_g = blk * 8U + static_cast<std::uint32_t>(wave);
-  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
-  const std::uint32_t ti_mine = (half_id == 0) ? ti_g : ti_u;
+  const std::uint32_t ti =
+      (is_up ? (half_n >> 4) : 0U) + blk * 8U + static_cast<std::uint32_t>(r_wave);
 
-  int32x8_t acc_g[4];
-  int32x8_t acc_u[4];
+  int32x8_t acc[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    acc_g[j] = {0, 0, 0, 0, 0, 0, 0, 0};
-    acc_u[j] = {0, 0, 0, 0, 0, 0, 0, 0};
-  }
+  for (int j = 0; j < 4; ++j)
+    acc[j] = {0, 0, 0, 0, 0, 0, 0, 0};
 
   const auto* act_v4 = reinterpret_cast<const int32x4_t*>(act_i8);
   const std::uint32_t live_m_padded = static_cast<std::uint32_t>(live_tok_tiles) * 16U;
@@ -1162,7 +1541,7 @@ __global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
     const std::uint32_t n_tj = min(kPrefillBkTiles, nt_k - tj0);
     const std::uint32_t total = live_m_padded * n_tj;
     for (std::uint32_t idx = static_cast<std::uint32_t>(tid); idx < total;
-         idx += 256U) {
+         idx += 512U) {
       const std::uint32_t m = idx / n_tj;
       const std::uint32_t dt = idx - m * n_tj;
       const int j = static_cast<int>(m >> 4);
@@ -1175,9 +1554,8 @@ __global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
       }
     }
     __syncthreads();
-    DispatchWmmaGateUpChunk(d.code, d.W, e_streams, sh.b, ti_mine, sub_lane,
-                            half_id, half_base, nt_k, tj0, n_tj, live_tok_tiles,
-                            acc_g, acc_u);
+    DispatchWmmaDownChunk(d.code, d.W, e_streams, sh.b, ti, sub_lane, half_id,
+                          half_base, nt_k, tj0, n_tj, live_tok_tiles, acc);
     __syncthreads();
   }
 
@@ -1186,8 +1564,8 @@ __global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
           ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
           : nullptr;
 
-  // Epilogue: process 8 tokens in parallel (1 wave per token for WHT128).
-  // Unrolled over compile-time `j` so `acc_g[0..3]`/`acc_u[0..3]` stay in VGPRs.
+  // Epilogue: all 16 waves work in parallel (waves 0..7 unrotate 8 gate tokens
+  // while waves 8..15 simultaneously unrotate the matching 8 up tokens).
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     if (j >= live_tok_tiles)
@@ -1202,31 +1580,47 @@ __global__ __launch_bounds__(256, 2) void FitqMoeGateUpSwiGluPrefillKernel(
       if (dm >= 0 && dm < n_grp) {
         const float sc = s_sc[tok_group + dm];
         const float ct = s_ct[tok_group + dm];
+        if (is_up == 0) {
 #pragma unroll
-        for (int l = 0; l < 8; ++l) {
-          const int rl = wave * 16 + 2 * l + half_id;
-          sh.epi.g[dm][rl] =
-              (static_cast<float>(acc_g[j][l]) - ct) * sc * s_srg[rl];
-          sh.epi.u[dm][rl] =
-              (static_cast<float>(acc_u[j][l]) - ct) * sc * s_sru[rl];
+          for (int l = 0; l < 8; ++l) {
+            const int rl = r_wave * 16 + 2 * l + half_id;
+            sh.epi.g[dm][rl] =
+                (static_cast<float>(acc[j][l]) - ct) * sc * s_srg[rl];
+          }
+        } else {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            const int rl = r_wave * 16 + 2 * l + half_id;
+            sh.epi.u[dm][rl] =
+                (static_cast<float>(acc[j][l]) - ct) * sc * s_sru[rl];
+          }
         }
       }
       __syncthreads();
-      if (wave < n_grp) {
-        UnrotateOut128Wave(sh.epi.g[wave], os_e, blk * 128U, st.rot_out, lane);
-        UnrotateOut128Wave(sh.epi.u[wave], os_e, half_n + blk * 128U,
-                           st.rot_out, lane);
+      if (r_wave < n_grp) {
+        if (is_up == 0) {
+          UnrotateOut128Wave(sh.epi.g[r_wave], os_e, blk * 128U, st.rot_out,
+                             lane);
+        } else {
+          UnrotateOut128Wave(sh.epi.u[r_wave], os_e, half_n + blk * 128U,
+                             st.rot_out, lane);
+        }
       }
       __syncthreads();
       const int total_out = n_grp * 128;
-      for (int idx = tid; idx < total_out; idx += 256) {
+      for (int idx = tid; idx < total_out; idx += 512) {
         const int dmi = idx >> 7;
         const int r = idx & 127;
         const float g = sh.epi.g[dmi][r];
         const float u = sh.epi.u[dmi][r];
-        out[static_cast<std::size_t>(s_slot[tok_group + dmi]) * half_n +
-            blk * 128U + static_cast<std::uint32_t>(r)] =
-            (g / (1.0F + expf(-g))) * u;
+        const float sw = (g / (1.0F + expf(-g))) * u;
+        const std::size_t out_idx =
+            static_cast<std::size_t>(s_slot[tok_group + dmi]) * half_n +
+            blk * 128U + static_cast<std::uint32_t>(r);
+        if (out_f32 != nullptr)
+          out_f32[out_idx] = sw;
+        if (out_f16 != nullptr)
+          out_f16[out_idx] = __float2half(sw);
       }
       __syncthreads();
     }
@@ -1400,12 +1794,17 @@ bool FitqRotateQuantizeA8(const float* x, const std::uint32_t* sign_in,
   if (rot_in == 128U && (K % 128U) == 0U && K <= 1024U) {
     const std::uint32_t grid = (rows + 3U) / 4U;
     if (K <= 640U) {
-      FitqRotateQuantizeA8Rot128F32Kernel<5><<<grid, 128, 0, stream>>>(
+      FitqRotateQuantizeA8Rot128Kernel<float, 5><<<grid, 128, 0, stream>>>(
           x, sign_in, ids, rows, K, act_i8, act_scale, act_sum);
     } else {
-      FitqRotateQuantizeA8Rot128F32Kernel<8><<<grid, 128, 0, stream>>>(
+      FitqRotateQuantizeA8Rot128Kernel<float, 8><<<grid, 128, 0, stream>>>(
           x, sign_in, ids, rows, K, act_i8, act_scale, act_sum);
     }
+    return hipGetLastError() == hipSuccess;
+  }
+  if (rot_in == 512U && (K % 512U) == 0U && K <= 4096U && rows <= 64U) {
+    FitqRotateQuantizeA8Rot512Kernel<float><<<rows, 512, 0, stream>>>(
+        x, sign_in, ids, K, act_i8, act_scale, act_sum);
     return hipGetLastError() == hipSuccess;
   }
   FitqRotateQuantizeA8Kernel<float><<<rows, 128, 0, stream>>>(
@@ -1421,6 +1820,22 @@ bool FitqRotateQuantizeA8Half(const __half* x_half,
                               std::int32_t* act_sum, hipStream_t stream) {
   if (rows == 0U || K == 0U || K > 4096U)
     return false;
+  if (rot_in == 128U && (K % 128U) == 0U && K <= 1024U) {
+    const std::uint32_t grid = (rows + 3U) / 4U;
+    if (K <= 640U) {
+      FitqRotateQuantizeA8Rot128Kernel<__half, 5><<<grid, 128, 0, stream>>>(
+          x_half, sign_in, ids, rows, K, act_i8, act_scale, act_sum);
+    } else {
+      FitqRotateQuantizeA8Rot128Kernel<__half, 8><<<grid, 128, 0, stream>>>(
+          x_half, sign_in, ids, rows, K, act_i8, act_scale, act_sum);
+    }
+    return hipGetLastError() == hipSuccess;
+  }
+  if (rot_in == 512U && (K % 512U) == 0U && K <= 4096U && rows <= 64U) {
+    FitqRotateQuantizeA8Rot512Kernel<__half><<<rows, 512, 0, stream>>>(
+        x_half, sign_in, ids, K, act_i8, act_scale, act_sum);
+    return hipGetLastError() == hipSuccess;
+  }
   FitqRotateQuantizeA8Kernel<__half><<<rows, 128, 0, stream>>>(
       x_half, sign_in, ids, K, rot_in, act_i8, act_scale, act_sum);
   return hipGetLastError() == hipSuccess;
@@ -1473,16 +1888,85 @@ bool FitqMoeDownDecode(const FitqExpertStack& down, const float* x,
   return hipGetLastError() == hipSuccess;
 }
 
+bool FitqBuildDecodeGroups(const std::int32_t* bounds,
+                           const std::uint32_t* counts,
+                           std::uint32_t num_experts,
+                           const FitqScratch& scratch, hipStream_t stream) {
+  if (num_experts == 0U || num_experts > 512U || bounds == nullptr ||
+      counts == nullptr || scratch.decode_groups == nullptr ||
+      scratch.decode_num_groups == nullptr)
+    return false;
+  FitqBuildDecodeGroupsKernel<<<1, 512, 0, stream>>>(
+      bounds, counts, num_experts,
+      reinterpret_cast<uint2*>(scratch.decode_groups),
+      scratch.decode_num_groups);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool FitqMoeGateUpSwiGluDecodeGrouped(
+    const FitqExpertStack& gate_up, const float* x,
+    const std::int32_t* rows_token, const std::int32_t* rows_slot, float* out,
+    std::uint32_t n_tokens, std::uint32_t used, const FitqScratch& scratch,
+    hipStream_t stream, hipEvent_t ev_after_rot) {
+  const std::uint32_t slots = n_tokens * used;
+  const std::uint32_t half_n = gate_up.N >> 1;
+  if (slots == 0U || !gate_up.fused_gate_up || (half_n % 128U) != 0U ||
+      (gate_up.K % 16U) != 0U || gate_up.K > 4096U ||
+      n_tokens > scratch.max_act_rows || slots > scratch.max_act_rows ||
+      scratch.decode_groups == nullptr || scratch.decode_num_groups == nullptr ||
+      static_cast<std::size_t>(n_tokens) * gate_up.K > scratch.act_i8_bytes)
+    return false;
+  if (!FitqRotateQuantizeA8(x, gate_up.sign_in, nullptr, n_tokens, gate_up.K,
+                            gate_up.rot_in, scratch.act_i8, scratch.act_scale,
+                            scratch.act_sum, stream))
+    return false;
+  if (ev_after_rot != nullptr)
+    (void)hipEventRecord(ev_after_rot, stream);
+  const dim3 grid(half_n / 128U, slots);
+  FitqMoeGateUpSwiGluDecodeGroupedKernel<<<grid, 512, 0, stream>>>(
+      gate_up, scratch.act_i8, scratch.act_scale, scratch.act_sum,
+      reinterpret_cast<const uint2*>(scratch.decode_groups),
+      scratch.decode_num_groups, rows_token, rows_slot, out);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool FitqMoeDownDecodeGrouped(const FitqExpertStack& down, const float* x,
+                              const std::int32_t* ids,
+                              const std::int32_t* rows_slot, float* out,
+                              std::uint32_t n_tokens, std::uint32_t used,
+                              const FitqScratch& scratch, hipStream_t stream,
+                              hipEvent_t ev_after_rot) {
+  const std::uint32_t slots = n_tokens * used;
+  if (slots == 0U || (down.N % 128U) != 0U || (down.K % 16U) != 0U ||
+      down.K > 4096U || slots > scratch.max_act_rows ||
+      scratch.decode_groups == nullptr || scratch.decode_num_groups == nullptr ||
+      static_cast<std::size_t>(slots) * down.K > scratch.act_i8_bytes)
+    return false;
+  if (!FitqRotateQuantizeA8(x, down.sign_in,
+                            down.shared_sign_in ? nullptr : ids, slots, down.K,
+                            down.rot_in, scratch.act_i8, scratch.act_scale,
+                            scratch.act_sum, stream))
+    return false;
+  if (ev_after_rot != nullptr)
+    (void)hipEventRecord(ev_after_rot, stream);
+  const dim3 grid(down.N / 128U, slots);
+  FitqMoeDownDecodeGroupedKernel<<<grid, 256, 0, stream>>>(
+      down, scratch.act_i8, scratch.act_scale, scratch.act_sum,
+      reinterpret_cast<const uint2*>(scratch.decode_groups),
+      scratch.decode_num_groups, rows_slot, out);
+  return hipGetLastError() == hipSuccess;
+}
+
 bool FitqMoeGateUpSwiGluPrefill(const FitqExpertStack& gate_up,
                                 const __half* x_half,
                                 const std::int32_t* tiles,
                                 std::uint32_t n_tiles,
                                 const std::int32_t* bounds,
                                 const std::int32_t* rows_token,
-                                const std::int32_t* rows_slot, float* out,
+                                const std::int32_t* rows_slot, float* out_f32,
                                 std::uint32_t n_tokens,
                                 const FitqScratch& scratch, hipStream_t stream,
-                                hipEvent_t ev_after_rot) {
+                                hipEvent_t ev_after_rot, __half* out_f16) {
   const std::uint32_t half_n = gate_up.N >> 1;
   if (n_tiles == 0U)
     return true;
@@ -1498,9 +1982,9 @@ bool FitqMoeGateUpSwiGluPrefill(const FitqExpertStack& gate_up,
   if (ev_after_rot != nullptr)
     (void)hipEventRecord(ev_after_rot, stream);
   const dim3 grid(half_n / 128U, n_tiles);
-  FitqMoeGateUpSwiGluPrefillKernel<<<grid, 256, 0, stream>>>(
+  FitqMoeGateUpSwiGluPrefillKernel<<<grid, 512, 0, stream>>>(
       gate_up, scratch.act_i8, scratch.act_scale, scratch.act_sum, tiles,
-      bounds, rows_token, rows_slot, out);
+      bounds, rows_token, rows_slot, out_f32, out_f16);
   return hipGetLastError() == hipSuccess;
 }
 
@@ -1521,6 +2005,33 @@ bool FitqMoeDownPrefill(const FitqExpertStack& down, const float* x,
                             down.shared_sign_in ? nullptr : ids, slots, down.K,
                             down.rot_in, scratch.act_i8, scratch.act_scale,
                             scratch.act_sum, stream))
+    return false;
+  if (ev_after_rot != nullptr)
+    (void)hipEventRecord(ev_after_rot, stream);
+  const dim3 grid(down.N / 128U, n_tiles);
+  FitqMoeDownPrefillKernel<<<grid, 256, 0, stream>>>(
+      down, scratch.act_i8, scratch.act_scale, scratch.act_sum, tiles, bounds,
+      rows_slot, out_f32, out_f16);
+  return hipGetLastError() == hipSuccess;
+}
+
+bool FitqMoeDownPrefillHalf(const FitqExpertStack& down, const __half* x_half,
+                            const std::int32_t* ids, const std::int32_t* tiles,
+                            std::uint32_t n_tiles, const std::int32_t* bounds,
+                            const std::int32_t* rows_slot, float* out_f32,
+                            __half* out_f16, std::uint32_t slots,
+                            const FitqScratch& scratch, hipStream_t stream,
+                            hipEvent_t ev_after_rot) {
+  if (n_tiles == 0U)
+    return true;
+  if ((down.N % 128U) != 0U || (down.K % 16U) != 0U || down.K > 4096U ||
+      slots > scratch.max_act_rows ||
+      static_cast<std::size_t>(slots) * down.K > scratch.act_i8_bytes)
+    return false;
+  if (!FitqRotateQuantizeA8Half(x_half, down.sign_in,
+                                down.shared_sign_in ? nullptr : ids, slots,
+                                down.K, down.rot_in, scratch.act_i8,
+                                scratch.act_scale, scratch.act_sum, stream))
     return false;
   if (ev_after_rot != nullptr)
     (void)hipEventRecord(ev_after_rot, stream);

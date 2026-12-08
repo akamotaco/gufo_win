@@ -77,6 +77,10 @@ public:
     scratch_.act_i8 = reinterpret_cast<std::int8_t*>(base + lay.act_i8);
     scratch_.act_scale = reinterpret_cast<float*>(base + lay.act_scale);
     scratch_.act_sum = reinterpret_cast<std::int32_t*>(base + lay.act_sum);
+    scratch_.decode_groups =
+        reinterpret_cast<std::uint64_t*>(base + lay.decode_groups);
+    scratch_.decode_num_groups =
+        reinterpret_cast<std::uint32_t*>(base + lay.decode_num_groups);
     scratch_.act_i8_bytes = lay.act_i8_bytes;
     scratch_.max_act_rows = lay.max_act_rows;
     dev_tiles_ = reinterpret_cast<std::int32_t*>(base + lay.tiles);
@@ -155,6 +159,8 @@ private:
     std::size_t act_scale{0};
     std::size_t act_sum{0};
     std::size_t tiles{0};
+    std::size_t decode_groups{0};
+    std::size_t decode_num_groups{0};
     std::uint32_t max_act_rows{0};
     std::uint32_t max_tiles{0};
     std::size_t total{0};
@@ -198,6 +204,9 @@ private:
     p.act_scale = take(static_cast<std::size_t>(p.max_act_rows) * sizeof(float));
     p.act_sum = take(static_cast<std::size_t>(p.max_act_rows) * sizeof(std::int32_t));
     p.tiles = take(static_cast<std::size_t>(p.max_tiles) * sizeof(std::int32_t));
+    p.decode_groups =
+        take(static_cast<std::size_t>(p.max_act_rows) * sizeof(std::uint64_t));
+    p.decode_num_groups = take(64);
     p.total = at;
     return true;
   }
@@ -218,19 +227,47 @@ private:
     const bool side = routing.overlap && !routing.last_only;
     if (!ctx.defaults.SharedExpert(ctx, routing, x, side))
       return false;
+    const bool use_grouped =
+        ctx.n_tokens >= 3U && routing.num_experts <= 512U &&
+        s.routed_bounds != nullptr && s.expert_counts != nullptr &&
+        s.rows_token != nullptr && s.rows_slot != nullptr;
+    if (use_grouped) {
+      ctx.defaults.CompactRoutes(ctx, routing);
+      if (!rocm::FitqBuildDecodeGroups(s.routed_bounds, s.expert_counts,
+                                       routing.num_experts, scratch_,
+                                       ctx.stream))
+        return Fail(ctx, "FITQ decode group build failed");
+    }
     if (prof_enabled_)
       (void)hipEventRecord(ev_[1], ctx.stream);
-    if (!rocm::FitqMoeGateUpSwiGluDecode(
-            gate_fmt->stack, x, routing.ids, s.gate, ctx.n_tokens, routing.used,
-            scratch_, ctx.stream, nullptr, prof_enabled_ ? ev_[2] : nullptr))
-      return Fail(ctx, "FITQ decode MoE launch failed");
+    if (use_grouped) {
+      if (!rocm::FitqMoeGateUpSwiGluDecodeGrouped(
+              gate_fmt->stack, x, s.rows_token, s.rows_slot, s.gate,
+              ctx.n_tokens, routing.used, scratch_, ctx.stream,
+              prof_enabled_ ? ev_[2] : nullptr))
+        return Fail(ctx, "FITQ grouped decode gate_up failed");
+    } else {
+      if (!rocm::FitqMoeGateUpSwiGluDecode(
+              gate_fmt->stack, x, routing.ids, s.gate, ctx.n_tokens,
+              routing.used, scratch_, ctx.stream, nullptr,
+              prof_enabled_ ? ev_[2] : nullptr))
+        return Fail(ctx, "FITQ decode MoE launch failed");
+    }
     if (prof_enabled_)
       (void)hipEventRecord(ev_[3], ctx.stream);
-    if (!rocm::FitqMoeDownDecode(
-            down_fmt->stack, s.gate, routing.ids, s.down, ctx.n_tokens,
-            routing.used, scratch_, ctx.stream,
-            prof_enabled_ ? ev_[4] : nullptr))
-      return Fail(ctx, "FITQ decode MoE launch failed");
+    if (use_grouped) {
+      if (!rocm::FitqMoeDownDecodeGrouped(
+              down_fmt->stack, s.gate, routing.ids, s.rows_slot, s.down,
+              ctx.n_tokens, routing.used, scratch_, ctx.stream,
+              prof_enabled_ ? ev_[4] : nullptr))
+        return Fail(ctx, "FITQ grouped decode down failed");
+    } else {
+      if (!rocm::FitqMoeDownDecode(
+              down_fmt->stack, s.gate, routing.ids, s.down, ctx.n_tokens,
+              routing.used, scratch_, ctx.stream,
+              prof_enabled_ ? ev_[4] : nullptr))
+        return Fail(ctx, "FITQ decode MoE launch failed");
+    }
     if (prof_enabled_)
       (void)hipEventRecord(ev_[5], ctx.stream);
     if (side && !ctx.defaults.JoinSide(ctx))
@@ -289,20 +326,21 @@ private:
     const std::uint32_t slots = ctx.n_tokens * routing.used;
     const auto* x_half = static_cast<const __half*>(
         ctx.defaults.HalfRows(ctx, x, gate_fmt->stack.K));
+    auto* gate_half = reinterpret_cast<__half*>(s.gate);
     if (!rocm::FitqMoeGateUpSwiGluPrefill(
             gate_fmt->stack, x_half, dev_tiles_, n_tiles, s.routed_bounds,
-            s.rows_token, s.rows_slot, s.gate, ctx.n_tokens, scratch_,
-            ctx.stream, prof_enabled_ ? ev_[2] : nullptr))
+            s.rows_token, s.rows_slot, nullptr, ctx.n_tokens, scratch_,
+            ctx.stream, prof_enabled_ ? ev_[2] : nullptr, gate_half))
       return Fail(ctx, "FITQ prefill gate_up failed");
     if (prof_enabled_)
       (void)hipEventRecord(ev_[3], ctx.stream);
 
     auto* down_half = reinterpret_cast<__half*>(s.down);
-    if (!rocm::FitqMoeDownPrefill(down_fmt->stack, s.gate, routing.ids,
-                                  dev_tiles_, n_tiles, s.routed_bounds,
-                                  s.rows_slot, nullptr, down_half, slots,
-                                  scratch_, ctx.stream,
-                                  prof_enabled_ ? ev_[4] : nullptr))
+    if (!rocm::FitqMoeDownPrefillHalf(down_fmt->stack, gate_half, routing.ids,
+                                      dev_tiles_, n_tiles, s.routed_bounds,
+                                      s.rows_slot, nullptr, down_half, slots,
+                                      scratch_, ctx.stream,
+                                      prof_enabled_ ? ev_[4] : nullptr))
       return Fail(ctx, "FITQ prefill down failed");
     if (prof_enabled_)
       (void)hipEventRecord(ev_[5], ctx.stream);

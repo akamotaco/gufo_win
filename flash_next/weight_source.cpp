@@ -4,12 +4,16 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <gufo/ext/families/qwen/models/flash_next/ngram.hpp>
 #include <gufo/ext/families/qwen/text/tokenizer.hpp>
 #include <gufo/ext/platform/fs.hpp>
+#include <numeric>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -72,13 +76,30 @@ public:
         *error = "Qwen3.8-Flash-Next FITQ omits built-in MTP; omit --mtp-model";
       return false;
     }
+    if (const char* env = std::getenv("GUFO_FITQ_PROFILE");
+        env != nullptr && env[0] != '\0' && env[0] != '0')
+      prof_load_ = true;
+    const auto t0 = std::chrono::steady_clock::now();
     file_ = FitqFile::Open(model_path, error);
+    if (prof_load_) {
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      std::fprintf(stderr, "[FITQ-LOAD] Open: %.1f ms\n", ms);
+    }
     return file_ != nullptr;
   }
 
   bool BindTrunk(ModelWeights* weights, std::string* error) override {
+    const auto t0 = std::chrono::steady_clock::now();
     auto bound =
         qwen38_flash_next_fitq::BindTrunk(*file_, host_, &ngram_, error);
+    if (prof_load_) {
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+      std::fprintf(stderr, "[FITQ-LOAD] BindTrunk (dense FWHT+Q8_0): %.1f ms\n", ms);
+    }
     if (!bound)
       return false;
     *weights = std::move(*bound);
@@ -152,6 +173,10 @@ public:
   }
 
   void UploadDone(bool measuring) override {
+    if (prof_load_ && !measuring) {
+      std::fprintf(stderr, "[FITQ-LOAD] Upload (FITQ experts, %zu stacks): %.1f ms\n",
+                   upload_stacks_, upload_ms_);
+    }
     // Free temporary host Q8_0 buffers once the uploading walk completes.
     if (!measuring)
       host_.ReleaseBuffers();
@@ -182,6 +207,9 @@ private:
   HostTensors host_;
   FitqNgramRef ngram_;
   std::deque<DeviceFormat> formats_;
+  bool prof_load_{false};
+  double upload_ms_{0.0};
+  std::size_t upload_stacks_{0};
 };
 
 qx::Tensor FitqWeightSource::Upload(const TensorRef& t,
@@ -255,50 +283,104 @@ qx::Tensor FitqWeightSource::Upload(const TensorRef& t,
   if (up.Measuring())
     return {};
 
+  const auto t_up0 = std::chrono::steady_clock::now();
   auto* streams_dst = static_cast<std::uint8_t*>(d_streams);
-  auto* srow_dst = static_cast<std::uint8_t*>(d_srow);
-  auto* os_dst = static_cast<std::uint8_t*>(d_out_signs);
-  auto* si_dst = static_cast<std::uint8_t*>(d_sign_in);
 
-  if (sign_in_bytes > 0 && ref.shared_sign_in) {
-    if (!up.CopyFromRegion(0, ref.shared_sign_in_offset, sign_in_each, si_dst)) {
-      up.Fail("upload failed for shared sign_in of " + std::string(t.name));
-      return {};
-    }
-  }
-  for (std::size_t e = 0; e < E; ++e) {
+  // Sort experts by ascending file offset so SSD reads are sequential rather
+  // than jumping ~250 MB across code-type groups.
+  std::vector<std::size_t> order(E);
+  std::iota(order.begin(), order.end(), std::size_t{0});
+  std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    return ref.parts[a].streams_offset < ref.parts[b].streams_offset;
+  });
+
+  // Queue only the large (1.0-1.6 MB) packed streams through the async upload
+  // stager in ascending file order, without draining the pipeline per stack.
+  for (std::size_t idx = 0; idx < E; ++idx) {
+    const std::size_t e = order[idx];
     const auto& p = ref.parts[e];
     const std::size_t dst_off =
         static_cast<std::size_t>(descs[e].stream_word_offset) * 4U;
     if (!up.CopyFromRegion(0, p.streams_offset,
                            static_cast<std::size_t>(p.streams_bytes),
-                           streams_dst + dst_off) ||
-        !up.CopyFromRegion(0, p.s_row_offset, s_row_each,
-                           srow_dst + e * s_row_each)) {
+                           streams_dst + dst_off)) {
       up.Fail("upload failed for expert " + std::to_string(e) + " of " +
               std::string(t.name));
       return {};
     }
-    if (out_signs_each > 0 &&
-        !up.CopyFromRegion(0, p.out_signs_offset, out_signs_each,
-                           os_dst + e * out_signs_each)) {
-      up.Fail("upload failed for out_signs of " + std::string(t.name));
-      return {};
-    }
-    if (sign_in_each > 0 && !ref.shared_sign_in &&
-        !up.CopyFromRegion(0, p.sign_in_offset, sign_in_each,
-                           si_dst + e * sign_in_each)) {
-      up.Fail("upload failed for sign_in of " + std::string(t.name));
+  }
+
+  // Batch small per-expert metadata (s_row ~2.5 KB, out_signs ~160 B, sign_in
+  // ~80 B) into contiguous host staging buffers read in ascending offset order
+  // and upload in single bulk hipMemcpy calls instead of ~150K tiny stager jobs.
+  std::vector<std::uint8_t> srow_host(s_row_bytes);
+  std::vector<std::uint8_t> os_host(out_signs_bytes);
+  std::vector<std::uint8_t> si_host(sign_in_bytes);
+  std::vector<std::uint8_t> tmp_pair;
+  std::string rerr;
+
+  if (sign_in_bytes > 0 && ref.shared_sign_in) {
+    if (!file_->ReadBytes(ref.shared_sign_in_offset, sign_in_each,
+                          si_host.data(), &rerr)) {
+      up.Fail("read failed for shared sign_in of " + std::string(t.name) + ": " +
+              rerr);
       return {};
     }
   }
-  if (!up.Finish()) {
-    up.Fail("upload Finish failed for " + std::string(t.name));
-    return {};
+  for (std::size_t idx = 0; idx < E; ++idx) {
+    const std::size_t e = order[idx];
+    const auto& p = ref.parts[e];
+    bool coalesced = false;
+    if (out_signs_each > 0) {
+      const std::uint64_t lo = std::min(p.out_signs_offset, p.s_row_offset);
+      const std::uint64_t hi = std::max(p.out_signs_offset + out_signs_each,
+                                        p.s_row_offset + s_row_each);
+      if (hi - lo <= 8192ULL) {
+        tmp_pair.resize(static_cast<std::size_t>(hi - lo));
+        if (!file_->ReadBytes(lo, tmp_pair.size(), tmp_pair.data(), &rerr)) {
+          up.Fail("metadata read failed for expert " + std::to_string(e) +
+                  " of " + std::string(t.name) + ": " + rerr);
+          return {};
+        }
+        std::memcpy(os_host.data() + e * out_signs_each,
+                    tmp_pair.data() + (p.out_signs_offset - lo), out_signs_each);
+        std::memcpy(srow_host.data() + e * s_row_each,
+                    tmp_pair.data() + (p.s_row_offset - lo), s_row_each);
+        coalesced = true;
+      }
+    }
+    if (!coalesced) {
+      if (!file_->ReadBytes(p.s_row_offset, s_row_each,
+                            srow_host.data() + e * s_row_each, &rerr) ||
+          (out_signs_each > 0 &&
+           !file_->ReadBytes(p.out_signs_offset, out_signs_each,
+                             os_host.data() + e * out_signs_each, &rerr))) {
+        up.Fail("metadata read failed for expert " + std::to_string(e) +
+                " of " + std::string(t.name) + ": " + rerr);
+        return {};
+      }
+    }
+    if (sign_in_each > 0 && !ref.shared_sign_in) {
+      if (!file_->ReadBytes(p.sign_in_offset, sign_in_each,
+                            si_host.data() + e * sign_in_each, &rerr)) {
+        up.Fail("sign_in read failed for expert " + std::to_string(e) + " of " +
+                std::string(t.name) + ": " + rerr);
+        return {};
+      }
+    }
   }
-  if (hipMemcpy(d_descs, descs.data(), desc_bytes, hipMemcpyHostToDevice) !=
-      hipSuccess) {
-    up.Fail("descriptor upload failed for " + std::string(t.name));
+
+  if (hipMemcpy(d_srow, srow_host.data(), s_row_bytes, hipMemcpyHostToDevice) !=
+          hipSuccess ||
+      (out_signs_bytes > 0 &&
+       hipMemcpy(d_out_signs, os_host.data(), out_signs_bytes,
+                 hipMemcpyHostToDevice) != hipSuccess) ||
+      (sign_in_bytes > 0 &&
+       hipMemcpy(d_sign_in, si_host.data(), sign_in_bytes,
+                 hipMemcpyHostToDevice) != hipSuccess) ||
+      hipMemcpy(d_descs, descs.data(), desc_bytes, hipMemcpyHostToDevice) !=
+          hipSuccess) {
+    up.Fail("metadata upload failed for " + std::string(t.name));
     return {};
   }
 
@@ -317,6 +399,12 @@ qx::Tensor FitqWeightSource::Upload(const TensorRef& t,
   st.fused_gate_up = ref.fused_gate_up;
 
   const DeviceFormat& fmt = formats_.emplace_back(DeviceFormat{st, false});
+  if (prof_load_) {
+    upload_ms_ += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t_up0)
+                      .count();
+    upload_stacks_ += 1;
+  }
   const std::uint32_t logical_rows = ref.fused_gate_up ? (ref.N >> 1) : ref.N;
   return qx::Tensor(d_streams, core::GgmlType::kI32, ref.K, logical_rows,
                     static_cast<std::uint32_t>(E), &fmt);
