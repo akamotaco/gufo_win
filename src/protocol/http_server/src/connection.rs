@@ -24,7 +24,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Sleep;
 
 use crate::bridge::{GufoHttpCancel, GufoHttpResponder, ResponseBody, StreamAbortError};
-use crate::platform::format_peer_addr;
+use crate::forwarded::client_addr;
 use crate::{GufoHttpHeaderView, GufoHttpRequestView, GufoHttpSliceView};
 
 /// A request body that stops arriving, or a client that stops reading its
@@ -95,11 +95,11 @@ impl ConnectionTracker {
                 .filter_map(|(&id, c)| c.parked_since.map(|t| (id, t)))
                 .min_by_key(|&(_, t)| t)
                 .map(|(id, _)| id);
-            if let Some(id) = oldest_id {
-                if let Some(entry) = guard.get_mut(&id) {
-                    entry.parked_since = None;
-                    entry.evict.notify_one();
-                }
+            if let Some(id) = oldest_id
+                && let Some(entry) = guard.get_mut(&id)
+            {
+                entry.parked_since = None;
+                entry.evict.notify_one();
             }
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -117,21 +117,21 @@ impl ConnectionTracker {
     }
 
     fn set_state(&self, id: usize, serving: bool, parked: bool) {
-        if let Ok(mut guard) = self.conns.lock() {
-            if let Some(entry) = guard.get_mut(&id) {
-                entry.serving = serving;
-                entry.parked_since = parked.then(Instant::now);
-                entry.waiting_since = None;
-            }
+        if let Ok(mut guard) = self.conns.lock()
+            && let Some(entry) = guard.get_mut(&id)
+        {
+            entry.serving = serving;
+            entry.parked_since = parked.then(Instant::now);
+            entry.waiting_since = None;
         }
     }
 
     /// The connection holds its slot while the next request head arrives.
     fn set_waiting(&self, id: usize) {
-        if let Ok(mut guard) = self.conns.lock() {
-            if let Some(entry) = guard.get_mut(&id) {
-                entry.waiting_since = Some(Instant::now());
-            }
+        if let Ok(mut guard) = self.conns.lock()
+            && let Some(entry) = guard.get_mut(&id)
+        {
+            entry.waiting_since = Some(Instant::now());
         }
     }
 
@@ -342,10 +342,10 @@ impl AsyncRead for TrackedStream {
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &res {
             let newly_read = &buf.filled()[before..];
-            if let Some(pos) = newly_read.windows(4).position(|w| w == b"\r\n\r\n") {
-                if pos + 4 < newly_read.len() {
-                    self.pipelined.store(true, Ordering::Release);
-                }
+            if let Some(pos) = newly_read.windows(4).position(|w| w == b"\r\n\r\n")
+                && pos + 4 < newly_read.len()
+            {
+                self.pipelined.store(true, Ordering::Release);
             }
         }
         res
@@ -391,7 +391,8 @@ pub(crate) async fn serve_connection(
 ) {
     let ConnectionContext { slot, evict, mut shutdown, options, runtime } = ctx;
     let _ = stream.set_nodelay(true);
-    let peer_str = peer_addr.map(format_peer_addr).unwrap_or_else(|| "anonymous".to_string());
+    // The client is chosen per request: a local proxy names each one it serves.
+    let peer_ip = peer_addr.map(|addr| addr.ip());
     let served_count = Arc::new(AtomicUsize::new(0));
     let pipelined = Arc::new(AtomicBool::new(false));
 
@@ -417,7 +418,6 @@ pub(crate) async fn serve_connection(
     let runtime_svc = runtime.clone();
     let shutdown_svc = shutdown.clone();
     let served_svc = Arc::clone(&served_count);
-    let peer_svc = Arc::new(peer_str);
     let pipelined_svc = Arc::clone(&pipelined);
 
     let service = service_fn(move |req: Request<Incoming>| {
@@ -426,7 +426,6 @@ pub(crate) async fn serve_connection(
         let runtime = runtime_svc.clone();
         let shutdown = shutdown_svc.clone();
         let served = Arc::clone(&served_svc);
-        let peer = Arc::clone(&peer_svc);
         let pipelined = Arc::clone(&pipelined_svc);
         async move {
             slot.mark_serving();
@@ -439,7 +438,7 @@ pub(crate) async fn serve_connection(
                 || req.headers().contains_key(http::header::TRANSFER_ENCODING);
             let resp = handle_hyper_request(
                 req,
-                &peer,
+                peer_ip,
                 force_close,
                 &options,
                 &runtime,
@@ -494,14 +493,14 @@ pub(crate) async fn serve_connection(
 }
 
 struct CancelOnDrop {
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<GufoHttpCancel>,
     armed: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            self.cancel.store(true, Ordering::Release);
+            self.cancel.cancel();
         }
     }
 }
@@ -576,7 +575,7 @@ async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, u16> {
 
 async fn handle_hyper_request(
     mut req: Request<Incoming>,
-    peer_addr: &str,
+    peer_ip: Option<std::net::IpAddr>,
     force_close: bool,
     options: &ConnectionOptions,
     runtime: &Handle,
@@ -603,6 +602,8 @@ async fn handle_hyper_request(
         .iter()
         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
         .collect();
+    let client = peer_ip
+        .map_or_else(|| "anonymous".to_string(), |ip| client_addr(ip, req.headers()).to_string());
 
     let body_bytes = if rejection.is_some() || is_upgrade {
         Bytes::new()
@@ -618,11 +619,10 @@ async fn handle_hyper_request(
     // Unread or partial body bytes cannot be followed by another request.
     let force_close = force_close || rejection.is_some();
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(GufoHttpCancel::default());
     let mut cancel_guard = CancelOnDrop { cancel: Arc::clone(&cancel), armed: true };
     let (resp_tx, resp_rx) = oneshot::channel();
     let handler = Arc::clone(&options.handler);
-    let peer = peer_addr.to_string();
     let rt_handle = runtime.clone();
     let sse_interval = options.sse_heartbeat_interval;
     let cancel_for_handler = Arc::clone(&cancel);
@@ -643,7 +643,6 @@ async fn handle_hyper_request(
                 },
             })
             .collect();
-        let mut cancel_token = GufoHttpCancel::new(Arc::clone(&cancel_for_handler));
         let req_view = GufoHttpRequestView {
             method: GufoHttpSliceView {
                 data: method.as_ptr(),
@@ -667,12 +666,12 @@ async fn handle_hyper_request(
                 header_views.as_ptr()
             },
             headers_len: header_views.len(),
-            peer_addr: GufoHttpSliceView {
-                data: peer.as_ptr(),
-                len: peer.len(),
+            client_addr: GufoHttpSliceView {
+                data: client.as_ptr(),
+                len: client.len(),
             },
             http11: i32::from(http11),
-            cancel: &mut cancel_token as *mut GufoHttpCancel,
+            cancel: Arc::as_ptr(&cancel_for_handler),
             rejection: rejection.map_or(0, i32::from),
         };
         let mut responder = GufoHttpResponder::new(

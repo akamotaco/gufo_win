@@ -17,6 +17,7 @@ void TestDefaultOptions() {
   assert(opt.has_value());
   assert(opt->prompt_text == "Hello world");
   assert(opt->max_tokens == 128);
+  assert(opt->max_context == 0);
   assert(opt->sampling.temperature == 0.0F);
   assert(!opt->sampling_supplied.temperature && !opt->sampling_supplied.top_k);
   assert(opt->use_chat_template);
@@ -30,12 +31,13 @@ void TestDefaultOptions() {
 }
 
 void TestExplicitFlags() {
-  const std::array<const char*, 10> args = {
-      "--model", "model.gguf", "-n", "256",  "--temperature",
-      "0.7",     "--raw",      "-v", "Test", "prompt"};
+  const std::array<const char*, 12> args = {
+      "--model",       "model.gguf", "-c",    "8192", "-n",   "256",
+      "--temperature", "0.7",        "--raw", "-v",   "Test", "prompt"};
   const auto opt = gufo::test::ParsePromptOptions(args);
   assert(opt.has_value());
   assert(opt->model_path == "model.gguf");
+  assert(opt->max_context == 8192);
   assert(opt->max_tokens == 256);
   assert(opt->sampling.temperature > 0.69F &&
          opt->sampling.temperature < 0.71F);
@@ -80,6 +82,10 @@ void TestImageFlags() {
   const auto parsed = gufo::test::ParsePromptOptions(many);
   assert(parsed && parsed->image_paths.size() == 17);
   assert(!gufo::test::ParsePromptOptions(std::array{"--image", ""}));
+  std::string error;
+  assert(!gufo::test::ParsePromptOptions(
+      std::array{"--raw", "--image", "a.png", "Compare"}, &error));
+  assert(error.find("--raw cannot be used with --image") != std::string::npos);
 }
 
 void TestInvalidFlags() {
@@ -206,9 +212,6 @@ void TestPresetFixtures() {
       {TextModelPreset::kQwen38, true, 1.0F, 0.95F, 20, 0.0F},
       {TextModelPreset::kQwen38, std::nullopt, 1.0F, 0.95F, 20, 0.0F},
       {TextModelPreset::kQwen38, false, 0.7F, 0.8F, 20, 1.5F},
-      {TextModelPreset::kDeepSeekV4Flash, true, 1.0F, 0.95F, 0, 0.0F},
-      {TextModelPreset::kDeepSeekV4Flash, std::nullopt, 1.0F, 0.95F, 0, 0.0F},
-      {TextModelPreset::kDeepSeekV4Flash, false, 1.0F, 0.95F, 0, 0.0F},
   };
   for (const auto& row : rows) {
     const auto r =

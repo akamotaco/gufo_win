@@ -146,9 +146,23 @@ endif()
 
 if (ENGINE_ENABLE_HIP)
   enable_language(HIP)
-  # clang-cl compiles HIP like C++ on Windows, so ccache covers it there.
+  # clang-cl compiles HIP like C++ on Windows, so ccache covers it there,
+  # through cmake/hip_ccache_cwd.py: ccache alone compiles every HIP object
+  # uncached (/clang: options), and its /Fo would race (see below). Depend
+  # mode takes the headers from /showIncludes, which lists the device pass's
+  # too: the direct and preprocessed modes miss a header only the device pass
+  # includes and reuse a stale object. An empty base_dir keeps the absolute
+  # paths of a build without ccache: device code embeds __FILE__.
   if (GUFO_CCACHE_CLANG_CL)
-    set(CMAKE_HIP_COMPILER_LAUNCHER "${GUFO_CCACHE_PROGRAM}")
+    find_package(Python3 COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+      set(gufo_hip_ccache_cwd ON)
+      set(CMAKE_HIP_COMPILER_LAUNCHER "${Python3_EXECUTABLE}" -I
+        "${PROJECT_SOURCE_DIR}/cmake/hip_ccache_cwd.py" "${GUFO_CCACHE_PROGRAM}"
+        depend_mode=true base_dir=)
+    else()
+      set(CMAKE_HIP_COMPILER_LAUNCHER "${GUFO_CCACHE_PROGRAM}")
+    endif()
     set(CMAKE_DEPFILE_FLAGS_HIP "/showIncludes")
     set(CMAKE_HIP_DEPFILE_FORMAT msvc)
     message(STATUS "gufo: compiling HIP through ${GUFO_CCACHE_PROGRAM}")
@@ -176,6 +190,14 @@ if (ENGINE_ENABLE_HIP)
     # and is still recognised by ccache.
     string(REPLACE "/Fo<OBJECT>" "-o <OBJECT>" CMAKE_HIP_COMPILE_OBJECT
       "${CMAKE_HIP_COMPILE_OBJECT}")
+    # ccache hands clang-cl the object as /Fo again, so its launcher compiles
+    # each object from a directory of its own, given absolute paths.
+    if (gufo_hip_ccache_cwd)
+      string(REPLACE "-o <OBJECT>" "-o ${CMAKE_BINARY_DIR}/<OBJECT>"
+        CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")
+      string(REPLACE "/Fd<TARGET_COMPILE_PDB>" "/Fd${CMAKE_BINARY_DIR}/<TARGET_COMPILE_PDB>"
+        CMAKE_HIP_COMPILE_OBJECT "${CMAKE_HIP_COMPILE_OBJECT}")
+    endif()
   endif()
   find_package(hip REQUIRED)
   find_package(hipblas REQUIRED)
@@ -380,8 +402,15 @@ target_include_directories(gufo_diagnostics PUBLIC ${CMAKE_SOURCE_DIR})
 target_link_libraries(gufo_diagnostics PUBLIC gufo_platform gufo_json)
 # For the fingerprint's SHA-256 (src/platform/crypto/sha256.hpp).
 target_link_libraries(gufo_diagnostics PRIVATE gufo_core)
+# The compiler that built this binary, as diagnostics report it ("GCC 16.2.0").
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(GUFO_CXX_COMPILER "GCC ${CMAKE_CXX_COMPILER_VERSION}")
+else()
+  set(GUFO_CXX_COMPILER "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+endif()
 target_compile_definitions(gufo_diagnostics PRIVATE
-  GUFO_REVISION="${GUFO_REVISION}")
+  GUFO_REVISION="${GUFO_REVISION}"
+  GUFO_CXX_COMPILER="${GUFO_CXX_COMPILER}")
 
 if (ENGINE_ENABLE_HIP)
   target_sources(gufo_diagnostics PRIVATE
@@ -411,6 +440,7 @@ add_library(gufo_core STATIC
   src/formats/gguf/cpp/gguf_reader.cpp
   src/formats/gguf/cpp/gguf_identity.cpp
   src/runtime/constraint/json_constraint.cpp
+  src/runtime/constraint/json_tool_syntax.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
   src/runtime/lora/adapter.cpp
@@ -427,6 +457,16 @@ target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
 # Family libraries come before the model that needs them; they may depend on
 # gufo_core and on each other, never on a model directory.
 add_subdirectory(src/families/qwen)
+# The Qwen family libraries a test or tool links without a Qwen model; they
+# build whatever GUFO_EXTENSIONS selects. GUFO_QWEN_LIBRARIES adds the 27B
+# model when the qwen extension is selected.
+set(GUFO_QWEN_FAMILY_LIBRARIES
+  gufo_qwen_config
+  gufo_qwen_control_tokens
+  gufo_qwen_draft_vocab
+  gufo_qwen_hip_common
+  gufo_qwen_text
+  gufo_qwen_vision)
 
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
@@ -506,6 +546,7 @@ target_link_libraries(gufo_ext_runtime PUBLIC gufo_json gufo_safetensors)
 # side of the boundary, while models reach execution through gufo_ext_runtime.
 add_library(gufo_serving STATIC
   src/serving/text/component_text_cache.cpp
+  src/serving/text/frontier_text.cpp
   src/serving/text/text_model_runner.cpp
   src/serving/text/text_generation_scheduler.cpp
   src/serving/text/inference_backend.cpp
@@ -542,7 +583,7 @@ add_library(gufo_http STATIC
   src/serving/api/audio_tts_api.cpp
   src/serving/audio/tts_service.cpp
   src/serving/api/video_api.cpp
-  src/serving/vision/video_jobs.cpp
+  src/serving/vision/video_jobs/cpp/video_jobs.cpp
   src/serving/api/api_routes.cpp
   src/serving/api/multipart.cpp
   src/serving/api/websocket_upgrade.cpp
@@ -658,7 +699,7 @@ if (ENGINE_ENABLE_HIP AND GUFO_BUILD_TOOLS)
       gufo_kernel_bench_support
       gufo_diagnostics
       gufo_core
-      ${GUFO_QWEN_LIBRARIES}
+      ${GUFO_QWEN_FAMILY_LIBRARIES}
       gufo_qwen_kernels
       ${ROCTX_LIBRARY})
   else()
@@ -920,8 +961,12 @@ function(gufo_qwen_image_21_register_tests)
 endfunction()
 
   add_subdirectory(tests/families/qwen)
-  add_subdirectory(tests/models/qwen)
-  add_subdirectory(tests/models/qwen27b)
+  # Model test directories register only for selected extensions
+  # (GUFO_EXTENSIONS); excluded models define no targets to link.
+  if (TARGET gufo_qwen27b)
+    add_subdirectory(tests/models/qwen)
+    add_subdirectory(tests/models/qwen27b)
+  endif()
   gufo_loom_register_tests()
   gufo_qwen3_asr_register_tests()
   gufo_qwen_image_21_register_tests()
@@ -1078,24 +1123,28 @@ endfunction()
   add_test(NAME logprobs_test COMMAND logprobs_test)
   set_tests_properties(logprobs_test PROPERTIES LABELS "cpu;server;api;openai")
 
-  # openai_chat.cpp and the DeepSeek tool-call scanner come from gufo_http, and
-  # the chat template from the CPU-only DeepSeek text target: this test no
-  # longer compiles a second copy of any of them.
-  add_executable(openai_chat_test
-    tests/serving/api/openai_chat_test.cpp
-  )
-  target_link_libraries(openai_chat_test PRIVATE gufo_core gufo_logging gufo_http
-    gufo_deepseek_v4_flash_text ${GUFO_QWEN_LIBRARIES})
-  add_test(NAME openai_chat_test COMMAND openai_chat_test)
-  set_tests_properties(openai_chat_test PROPERTIES
-    LABELS "cpu;server;api;openai;streaming;tools")
+  # The suite covers the DeepSeek V4.1 chat template and tool dialect, so it
+  # needs the deepseek41flash extension's host target.
+  if (TARGET gufo_deepseek41flash)
+    # openai_chat.cpp comes from gufo_http, and the DeepSeek tool-call scanner
+    # and chat template from the extension's CPU-only host target: this test
+    # compiles no second copy of any of them.
+    add_executable(openai_chat_test
+      tests/serving/api/openai_chat_test.cpp
+    )
+    target_link_libraries(openai_chat_test PRIVATE gufo_core gufo_logging gufo_http
+      gufo_deepseek41flash ${GUFO_QWEN_FAMILY_LIBRARIES})
+    add_test(NAME openai_chat_test COMMAND openai_chat_test)
+    set_tests_properties(openai_chat_test PROPERTIES
+      LABELS "cpu;server;api;openai;streaming;tools")
+  endif()
 
   # Expected results of the generation parser over the corpus in
-  # tests/fixtures/generation_parse, with the real Qwen and DeepSeek scanners
-  # and tool grammar.
+  # tests/fixtures/generation_parse, with the real Qwen scanner and tool
+  # grammar.
   add_executable(generation_parse_test tests/serving/text/generation_parse_test.cpp)
   target_link_libraries(generation_parse_test PRIVATE gufo_core gufo_http
-    gufo_deepseek_v4_flash_text ${GUFO_QWEN_LIBRARIES})
+    ${GUFO_QWEN_FAMILY_LIBRARIES})
   # One test per corpus file, so a parallel ctest spreads them.
   file(GLOB generation_parse_corpus CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/tests/fixtures/generation_parse/*.json)
@@ -1253,6 +1302,13 @@ endfunction()
     GUFO_AUDIO_WEBSOCKET_GOLDEN="${PROJECT_SOURCE_DIR}/tests/serving/audio/audio_websocket_golden.jsonl")
   add_test(NAME audio_websocket_test COMMAND audio_websocket_test)
   set_tests_properties(audio_websocket_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
+
+  add_executable(voice_clear_desync_test
+    tests/serving/audio/voice_clear_desync_test.cpp)
+  target_link_libraries(voice_clear_desync_test PRIVATE gufo_http)
+  add_test(NAME voice_clear_desync_test COMMAND voice_clear_desync_test)
+  set_tests_properties(voice_clear_desync_test PROPERTIES
+    LABELS "cpu;server;audio" TIMEOUT 120)
   endif()
 
   add_test(NAME serve_cli_test
@@ -1260,12 +1316,26 @@ endfunction()
       $<TARGET_FILE:gufo>)
   set_tests_properties(serve_cli_test PROPERTIES LABELS "cpu;server;cli" TIMEOUT 30)
 
+  add_test(NAME serve_port_env_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/serve/serve_port_env_test.py
+      $<TARGET_FILE:gufo>)
+  set_tests_properties(serve_port_env_test PROPERTIES LABELS "cpu;server;cli" TIMEOUT 30)
+
   # Help, parse-error and exit-code goldens for every command line.
   # Re-record with `--record` when the CLI changes on purpose.
   add_test(NAME cli_parity_test
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_parity.py
       --check $<TARGET_FILE:gufo> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cli_parity)
   set_tests_properties(cli_parity_test PROPERTIES LABELS "cpu;cli" TIMEOUT 60)
+
+  # Banner glyph choice vs glibc-accepted UTF-8 locale spellings
+  # (src/cli/banner.cpp); drives the binary on a pty, so POSIX only.
+  if (NOT WIN32)
+    add_test(NAME banner_locale_test
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/banner_locale_test.py
+        $<TARGET_FILE:gufo>)
+    set_tests_properties(banner_locale_test PROPERTIES LABELS "cpu;cli" TIMEOUT 120)
+  endif()
 
   add_test(NAME kernel_resources_parser_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1373,8 +1443,12 @@ endfunction()
       LABELS "cpu;kernels" TIMEOUT 120)
   endif()
 
-  add_subdirectory(tests/models/deepseek_v4_flash)
-  add_subdirectory(tests/models/qwen38_flash_next)
+  if(TARGET gufo_qwen_qwen4exp_model)
+    add_subdirectory(tests/families/qwen/qwen4exp)
+  endif()
+  if(TARGET gufo_qwen38_flash_next)
+    add_subdirectory(tests/models/qwen38_flash_next)
+  endif()
   if(TARGET gufo_qwen4_35b_a3b)
     add_subdirectory(tests/models/qwen4_35b_a3b)
   endif()
@@ -1405,7 +1479,7 @@ endfunction()
 
   add_executable(text_model_runner_test tests/serving/text/text_model_runner_test.cpp)
   target_link_libraries(text_model_runner_test PRIVATE gufo_cache_fake gufo_serving
-    ${GUFO_QWEN_LIBRARIES})
+    ${GUFO_QWEN_FAMILY_LIBRARIES})
   add_test(NAME text_model_runner_test COMMAND text_model_runner_test)
   set_tests_properties(text_model_runner_test PROPERTIES
     LABELS "cpu;server;runner;cache;state;lifecycle")
@@ -1460,16 +1534,19 @@ endfunction()
   add_test(NAME prompt_cli_test COMMAND prompt_cli_test)
   set_tests_properties(prompt_cli_test PROPERTIES LABELS "cpu;server;cli")
 
-  add_executable(bench_cli_test
-    tests/cli/bench/bench_test.cpp
-    tests/support/cli_command_line.cpp
-  )
-  target_link_libraries(bench_cli_test PRIVATE gufo_llm_cli gufo_cli_host
-    gufo_qwen38_flash_next)
-  gufo_target_extensions(bench_cli_test EXTENSIONS ${gufo_selected_extensions})
+  # The bench options test also checks Flash-Next's YaRN rule.
+  if (TARGET gufo_qwen38_flash_next)
+    add_executable(bench_cli_test
+      tests/cli/bench/bench_test.cpp
+      tests/support/cli_command_line.cpp
+    )
+    target_link_libraries(bench_cli_test PRIVATE gufo_llm_cli gufo_cli_host
+      gufo_qwen38_flash_next)
+    gufo_target_extensions(bench_cli_test EXTENSIONS ${gufo_selected_extensions})
 
-  add_test(NAME bench_cli_test COMMAND bench_cli_test)
-  set_tests_properties(bench_cli_test PROPERTIES LABELS "cpu;server;cli")
+    add_test(NAME bench_cli_test COMMAND bench_cli_test)
+    set_tests_properties(bench_cli_test PROPERTIES LABELS "cpu;server;cli")
+  endif()
 
   add_executable(text_cli_dispatch_test tests/cli/text_cli_dispatch_test.cpp
     tests/support/cli_command_line.cpp)
@@ -1508,7 +1585,7 @@ endfunction()
 
     add_executable(video_jobs_test
       tests/serving/vision/video_jobs_test.cpp
-      src/serving/vision/video_jobs.cpp
+      src/serving/vision/video_jobs/cpp/video_jobs.cpp
     )
     target_link_libraries(video_jobs_test PRIVATE gufo_logging gufo_core
       ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
@@ -1516,10 +1593,22 @@ endfunction()
     set_tests_properties(video_jobs_test PROPERTIES
       LABELS "cpu;server;video;minimax-h3;queue;cancellation;quality")
 
+    # The Rust video job service against the frozen C++ one it replaced.
+    add_executable(video_jobs_reference_test
+      tests/serving/vision/video_jobs_reference_test.cpp
+      tests/serving/vision/video_jobs_reference.cpp
+      src/serving/vision/video_jobs/cpp/video_jobs.cpp
+    )
+    target_link_libraries(video_jobs_reference_test PRIVATE gufo_logging gufo_core
+      ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
+    add_test(NAME video_jobs_reference_test COMMAND video_jobs_reference_test)
+    set_tests_properties(video_jobs_reference_test PROPERTIES
+      LABELS "cpu;server;video;minimax-h3;queue;cancellation;correctness")
+
     add_executable(video_api_test
       tests/serving/api/video_api_test.cpp
       src/serving/api/video_api.cpp
-      src/serving/vision/video_jobs.cpp
+      src/serving/vision/video_jobs/cpp/video_jobs.cpp
     )
     target_link_libraries(video_api_test PRIVATE gufo_logging gufo_core
       ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
@@ -1534,7 +1623,7 @@ endfunction()
       tests/serving/api/video_api_reference.cpp
       src/serving/api/multipart.cpp
       src/serving/api/video_api.cpp
-      src/serving/vision/video_jobs.cpp
+      src/serving/vision/video_jobs/cpp/video_jobs.cpp
     )
     target_link_libraries(video_request_test PRIVATE gufo_logging gufo_core
       ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
@@ -1585,11 +1674,29 @@ endfunction()
   set_tests_properties(serving_bench_test PROPERTIES
     LABELS "cpu;tools;server;benchmarks;statistics;json")
 
+  add_test(NAME serving_bench_null_usage_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/serving_bench_null_usage_test.py)
+  set_tests_properties(serving_bench_null_usage_test PROPERTIES
+    LABELS "cpu;tools;server;benchmarks;statistics;json")
+
   add_test(NAME interface_bench_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/interface_bench_test.py)
   set_tests_properties(interface_bench_test PROPERTIES
     LABELS "cpu;tools;server;benchmarks;statistics;json")
+
+  add_test(NAME interface_bench_overhead_retry_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/interface_bench_overhead_retry_test.py)
+  set_tests_properties(interface_bench_overhead_retry_test PROPERTIES
+    LABELS "cpu;tools;server;benchmarks;statistics;json")
+
+  add_test(NAME mixed_bench_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/mixed_bench_test.py)
+  set_tests_properties(mixed_bench_test PROPERTIES
+    LABELS "cpu;tools;server;benchmarks")
 
   add_test(NAME functional_runner_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1612,7 +1719,7 @@ endfunction()
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/speculative_corpus_test.py)
   set_tests_properties(speculative_corpus_test PROPERTIES
-    LABELS "cpu;tools;benchmarks;speculative;ds4;qwen")
+    LABELS "cpu;tools;benchmarks;speculative;qwen")
 
   add_test(NAME prof_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1630,7 +1737,9 @@ endfunction()
   set_tests_properties(linux_sysfs_test PROPERTIES LABELS "cpu;diagnostics")
 
   add_executable(bandwidth_test tests/runtime/diagnostics/bandwidth_test.cpp)
-  target_compile_definitions(bandwidth_test PRIVATE TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/diagnostics")
+  target_compile_definitions(bandwidth_test PRIVATE TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/diagnostics"
+    GUFO_TEST_EXPECTED_REVISION="${GUFO_REVISION}"
+    GUFO_TEST_EXPECTED_CXX_COMPILER="${GUFO_CXX_COMPILER}")
   target_link_libraries(bandwidth_test PRIVATE gufo_diagnostics)
 
   add_test(NAME bandwidth_test COMMAND bandwidth_test)
@@ -1806,10 +1915,12 @@ endfunction()
   add_test(NAME ggml_gemm_parity_test COMMAND ggml_gemm_parity_test)
   set_tests_properties(ggml_gemm_parity_test PROPERTIES LABELS "cpu;core;quant")
 
-  add_executable(exact_token_test tests/models/qwen/exact_token_test.cpp)
-  target_link_libraries(exact_token_test PRIVATE gufo_core ${GUFO_QWEN_LIBRARIES})
-  add_test(NAME exact_token_test COMMAND exact_token_test)
-  set_tests_properties(exact_token_test PROPERTIES LABELS "cpu;quality;tokens")
+  if (TARGET gufo_qwen27b)
+    add_executable(exact_token_test tests/models/qwen/exact_token_test.cpp)
+    target_link_libraries(exact_token_test PRIVATE gufo_core ${GUFO_QWEN_LIBRARIES})
+    add_test(NAME exact_token_test COMMAND exact_token_test)
+    set_tests_properties(exact_token_test PROPERTIES LABELS "cpu;quality;tokens")
+  endif()
 
   add_test(NAME eval_http_test
     COMMAND ${Python3_EXECUTABLE}
@@ -2162,19 +2273,21 @@ endfunction()
     add_executable(hipblaslt_runtime_cache_test
       tests/runtime/hip/hipblaslt_runtime_cache_test.cpp)
     target_link_libraries(hipblaslt_runtime_cache_test PRIVATE
-      gufo_core ${GUFO_QWEN_LIBRARIES} hip::host)
+      gufo_core ${GUFO_QWEN_FAMILY_LIBRARIES} gufo_qwen_kernels hip::host)
     add_test(NAME hipblaslt_runtime_cache_test
       COMMAND hipblaslt_runtime_cache_test)
     set_tests_properties(hipblaslt_runtime_cache_test PROPERTIES
       LABELS "hip;gpu;hipblaslt;cache")
 
-    add_executable(persistent_deltanet_test
-      tests/families/qwen/persistent_deltanet_test.cpp)
-    target_link_libraries(persistent_deltanet_test PRIVATE gufo_core
-      ${GUFO_QWEN_LIBRARIES} hip::host)
-    add_test(NAME persistent_deltanet_test COMMAND persistent_deltanet_test)
-    set_tests_properties(persistent_deltanet_test PROPERTIES
-      LABELS "hip;gpu;kernels;deltanet;speculative")
+    if (TARGET gufo_qwen27b)
+      add_executable(persistent_deltanet_test
+        tests/families/qwen/persistent_deltanet_test.cpp)
+      target_link_libraries(persistent_deltanet_test PRIVATE gufo_core
+        ${GUFO_QWEN_LIBRARIES} hip::host)
+      add_test(NAME persistent_deltanet_test COMMAND persistent_deltanet_test)
+      set_tests_properties(persistent_deltanet_test PROPERTIES
+        LABELS "hip;gpu;kernels;deltanet;speculative")
+    endif()
 
     add_executable(gfx1151_acceptance_test tests/runtime/hip/gfx1151_acceptance_test.cpp)
     target_link_libraries(gfx1151_acceptance_test PRIVATE gufo_core hip::host roc::hipblas roc::rocblas)

@@ -221,6 +221,12 @@ public:
     return "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78";
   }
 
+  /// `ggml-org/Qwen4-35B-A3B-GGUF` tokenizer.chat_template.
+  [[nodiscard]] static constexpr std::string_view
+  GgmlOrgQwen4TemplateSha256() noexcept {
+    return "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f";
+  }
+
   /// The dialect of a GGUF artifact's recognized template; Qwen3.8 for any
   /// other template.
   [[nodiscard]] static QwenChatDialect DialectOf(
@@ -232,12 +238,16 @@ public:
       const ChatTemplateOptions& options = {},
       std::string* error_msg = nullptr);
 
+  /// When Qwen4 reorders tool results, rendered_order borrows the input
+  /// messages in the same order as their image offsets. Other dialects
+  /// preserve image order and leave rendered_order empty.
   [[nodiscard]] static std::optional<std::string> Render(
       std::span<const ChatMessage> messages, std::span<const ChatTool> tools,
       const ChatTemplateOptions& options = {}, std::string* error_msg = nullptr,
       std::vector<std::size_t>* image_offsets = nullptr,
       std::size_t* stable_prefix_bytes = nullptr,
-      std::vector<ContentSpan>* content_spans = nullptr);
+      std::vector<ContentSpan>* content_spans = nullptr,
+      std::vector<const ChatMessage*>* rendered_order = nullptr);
 
   /// Formats messages and tokenizes the rendered prompt with the given
   /// tokenizer.

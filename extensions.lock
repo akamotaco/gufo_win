@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "extensions": [
-    "deepseek_v4_flash",
+    "deepseek41flash",
     "embedding_gemma2",
     "inkling2",
     "loom",

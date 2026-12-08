@@ -57,7 +57,7 @@
 #include "src/serving/text/chat_request.hpp"
 #include "src/serving/text/sampling_request.hpp"
 #include "src/serving/text/stop_sequences.hpp"
-#include "src/serving/vision/video_jobs.hpp"
+#include "src/serving/vision/video_jobs/cpp/video_jobs.hpp"
 
 namespace gufo::server {
 namespace {
@@ -288,12 +288,13 @@ struct CompatibilityAllowances {
 };
 
 // The served name a validated request selected; responses echo it. A request
-// without one is answered under the primary name.
+// without one, or with an empty one, is answered under the primary name.
 std::string RequestedModel(const json::Value& body,
                            const TextGenerationBackend& backend) {
   const auto* model = body.find("model");
-  return model != nullptr && model->is_string() ? model->str()
-                                                : backend.model_id();
+  return model != nullptr && model->is_string() && !model->str().empty()
+             ? model->str()
+             : backend.model_id();
 }
 
 // Validate the text subset before dispatch so a client never gets an answer
@@ -308,7 +309,8 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   if (const auto* model = body.find("model"); model != nullptr) {
     if (!model->is_string())
       return InvalidCompatibilityRequest("'model' must be a string");
-    if (!backend.serves_model(model->str()))
+    // An empty name selects the primary model, as a missing one does.
+    if (!model->str().empty() && !backend.serves_model(model->str()))
       return Err(404, "Not Found", "requested model is not loaded",
                  "invalid_request_error", "model_not_found");
   }
@@ -836,8 +838,7 @@ std::optional<HttpResponse> DecodeCompatibilityChat(
                                          .output_config = true,
                                          .tools = true});
       };
-  if (auto error = DecodeChatRequest(api, req.body, environment,
-                                     /*require_model=*/true, decoded))
+  if (auto error = DecodeChatRequest(api, req.body, environment, decoded))
     return error;
   return std::nullopt;
 }
@@ -1704,15 +1705,10 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
     req.headers.emplace_back(view_str(view.headers[i].name),
                              view_str(view.headers[i].value));
   }
-  if (auto peer = view_str(view.peer_addr); !peer.empty()) {
-    req.client_id = std::move(peer);
+  if (auto client = view_str(view.client_addr); !client.empty()) {
+    req.client_id = std::move(client);
   }
   req.request_id = "r" + std::to_string(next_request.fetch_add(1) + 1);
-  GufoHttpCancel* cancel = view.cancel;
-  req.is_cancelled = [cancel] {
-    return cancel != nullptr && gufo_http_cancel_is_cancelled(cancel) != 0;
-  };
-
   bool traced = false;
   std::string traced_stream;
   std::mutex traced_mutex;
@@ -1752,6 +1748,17 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
 
   const Trace::RequestScope trace_scope(req.request_id);
   try {
+    if (view.cancel != nullptr) {
+      // Generation may retain a copy of the check after the handler returns.
+      std::shared_ptr<const GufoHttpCancel> cancel(
+          gufo_http_cancel_retain(view.cancel), gufo_http_cancel_release);
+      if (!cancel)
+        throw std::bad_alloc();
+      req.is_cancelled = [cancel = std::move(cancel)] {
+        return gufo_http_cancel_is_cancelled(cancel.get()) != 0;
+      };
+    }
+
     // The transport refuses a request it could not read whole; the reply
     // carries the usual headers and log line.
     const int rejection = view.rejection;
