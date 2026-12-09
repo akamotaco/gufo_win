@@ -161,9 +161,13 @@ public:
       for (std::uint32_t i = 0; i < dim; ++i)
         dst[i] = sc * static_cast<float>(static_cast<int>(src[2U + i]) - 128);
     };
-    return NgramTable::OpenCustom(file_->FileHandle(), ngram_.total_rows, dim,
-                                  row_bytes, std::move(reader),
-                                  std::move(decoder), error);
+    const std::uint64_t table_start =
+        std::min(ngram_.shards.front().scale_offset,
+                 ngram_.shards.front().u8_offset);
+    return NgramTable::OpenEncoded(file_->FileHandle(), table_start,
+                                   ngram_.total_rows, dim, row_bytes,
+                                   std::move(decoder), error,
+                                   std::move(reader));
   }
 
   [[nodiscard]] std::span<const core::GgufMappedRegion> Regions(
