@@ -627,53 +627,135 @@ void TestCounters() {
   table.reset();
   std::filesystem::remove(path);
 }
-void TestQ41Rows() {
-  const auto path = std::filesystem::temp_directory_path() / "qwen38_ngram_q41.bin";
-  constexpr std::uint64_t offset = 4099;
-  constexpr std::uint32_t dim = 160;
+
+// Split rows fetched by an OpenEncoded row reader must decode
+// identically across cold, duplicate, cached, and error-recovery gathers.
+void TestReaderRows() {
+  TemporaryDirectory temp("qwen-ngram-custom");
+  const auto path = temp.path() / "split_rows.bin";
+  constexpr std::uint32_t dim = 32;
+  constexpr std::uint32_t rows = 64;
+  constexpr std::size_t row_bytes = sizeof(float) + dim;
+  constexpr std::uint64_t scale_off = 128;
+  constexpr std::uint64_t data_off = 4096;
   {
     std::ofstream file(path, std::ios::binary);
-    file.seekp(offset);
-    for (int row = 0; row < 3; ++row) {
-      for (int b = 0; b < 5; ++b) {
-        const std::uint16_t d = row == 1 ? 0xc000 : 0x3800;
-        const std::uint16_t m = 0xbc00;
-        file.write(reinterpret_cast<const char*>(&d), 2);
-        file.write(reinterpret_cast<const char*>(&m), 2);
-        for (int j = 0; j < 16; ++j) {
-          const unsigned char q = ((15 - j) << 4) | j;
-          file.write(reinterpret_cast<const char*>(&q), 1);
-        }
+    std::vector<char> pad(data_off + rows * dim, 0);
+    file.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+    file.seekp(scale_off);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      const float sc = (r % 2 == 0) ? 0.5F : -1.25F;
+      file.write(reinterpret_cast<const char*>(&sc), sizeof(sc));
+    }
+    file.seekp(data_off);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      for (std::uint32_t c = 0; c < dim; ++c) {
+        const auto v = static_cast<std::uint8_t>((r * 5 + c * 3) % 256);
+        file.put(static_cast<char>(v));
       }
     }
+    Check(file.good(), "custom split fixture written");
   }
+
+  const auto file = gufo::platform::OpenReadFile(path);
+  Check(gufo::platform::FileValid(file), "open custom split file");
+  if (!gufo::platform::FileValid(file))
+    return;
+
+  std::atomic<std::uint32_t> read_calls{0};
+  std::atomic<bool> fail_reads{false};
+  auto read_exact = [](gufo::platform::PlatformFile f, std::uint64_t off,
+                       std::uint8_t* dst, std::size_t n) -> bool {
+    std::size_t done = 0;
+    std::error_code ec;
+    while (done < n) {
+      const std::size_t got =
+          gufo::platform::ReadAt(f, off + done, dst + done, n - done, ec);
+      if (got == 0 && ec == std::errc::interrupted)
+        continue;
+      if (got == 0)
+        return false;
+      done += got;
+    }
+    return true;
+  };
+  auto reader = [&](gufo::platform::PlatformFile f, std::uint32_t row,
+                    std::uint8_t* dst, std::size_t rb) -> bool {
+    read_calls.fetch_add(1, std::memory_order_relaxed);
+    if (fail_reads.load(std::memory_order_relaxed) || rb < row_bytes)
+      return false;
+    return read_exact(f, scale_off + std::uint64_t{row} * sizeof(float), dst,
+                      sizeof(float)) &&
+           read_exact(f, data_off + std::uint64_t{row} * dim,
+                      dst + sizeof(float), dim);
+  };
+  auto decoder = [](const std::uint8_t* src, std::uint32_t, float* dst) {
+    float sc = 0.0F;
+    std::memcpy(&sc, src, sizeof(sc));
+    for (std::uint32_t c = 0; c < dim; ++c)
+      dst[c] = sc * static_cast<float>(
+                        static_cast<int>(src[sizeof(float) + c]) - 128);
+  };
+
   std::string error;
-  auto table = OpenTable(path, offset, 3, dim, gufo::core::GgmlType::kQ4_1, &error);
-  Check(table != nullptr, "Q4_1 open");
+  Check(q::NgramTable::OpenEncoded(file, 0, rows, dim, row_bytes, {}, &error,
+                                   reader) == nullptr,
+        "OpenEncoded reader rejects empty decoder");
+  Check(q::NgramTable::OpenEncoded(file, 0, rows, 0, row_bytes, decoder, &error,
+                                   reader) == nullptr,
+        "OpenEncoded reader rejects zero dim");
+  Check(q::NgramTable::OpenEncoded(file, 0, rows, dim, 0, decoder, &error,
+                                   reader) == nullptr,
+        "OpenEncoded reader rejects zero row_bytes");
+
+  auto table = q::NgramTable::OpenEncoded(file, scale_off, rows, dim, row_bytes,
+                                          decoder, &error, reader);
+  gufo::platform::CloseFile(file);
+  Check(table != nullptr, error.c_str());
   if (table) {
-    const std::array<std::uint32_t, 4> ids{2, 1, 2, 0};
-    std::array<float, 4 * dim> out{};
-    for (int pass = 0; pass < 2; ++pass) {
-      Check(table->Read(ids, out), "Q4_1 cold and cached gather");
-      for (std::size_t r = 0; r < ids.size(); ++r) {
-        const float d = ids[r] == 1 ? -2.0F : 0.5F;
-        for (std::uint32_t j = 0; j < dim; ++j) {
-          const int q = j % 32 < 16 ? j % 16 : 15 - j % 16;
-          Check(out[r * dim + j] == d * q - 1.0F, "Q4_1 scale minimum nibble order");
+    const auto verify_ids = [&](std::span<const std::uint32_t> ids) {
+      std::vector<float> out(ids.size() * dim + 8, -77.0F);
+      Check(table->Read(ids, std::span(out).first(ids.size() * dim)),
+            "OpenEncoded reader gather completes");
+      for (std::size_t i = 0; i < ids.size(); ++i) {
+        const float sc = (ids[i] % 2 == 0) ? 0.5F : -1.25F;
+        for (std::uint32_t c = 0; c < dim; ++c) {
+          const float expected =
+              sc * static_cast<float>(
+                       static_cast<int>((ids[i] * 5 + c * 3) % 256) - 128);
+          Check(out[i * dim + c] == expected,
+                "OpenEncoded reader decoded value");
         }
       }
-    }
-    std::array<std::uint32_t, 1> invalid{3};
-    Check(!table->Read(invalid, std::span(out).first(dim)), "Q4_1 row bounds");
+      for (std::size_t i = ids.size() * dim; i < out.size(); ++i)
+        Check(out[i] == -77.0F, "OpenEncoded reader output guard");
+    };
+
+    const std::array<std::uint32_t, 6> warm{0, 17, 63, 17, 0, 5};
+    verify_ids(warm);
+    Check(read_calls.load() == 4,
+          "OpenEncoded reader deduplicates cold gather");
+    verify_ids(warm);
+    Check(read_calls.load() == 4,
+          "OpenEncoded reader serves repeat gather from cache");
+
+    const std::array<std::uint32_t, 1> oob{rows};
+    std::vector<float> tmp(dim);
+    Check(!table->Read(oob, tmp),
+          "OpenEncoded reader rejects out-of-range row");
+
+    fail_reads.store(true);
+    const std::array<std::uint32_t, 1> uncached{33};
+    Check(!table->Read(uncached, tmp),
+          "OpenEncoded reader propagates reader failure");
+    fail_reads.store(false);
+    verify_ids(uncached);
     table.reset();
   }
-  std::filesystem::remove(path);
 }
-
 }  // namespace
 
 int main() {
-  TestQ41Rows();
   TestReplacedPath();
   TestHash();
   TestRemainders();
@@ -683,6 +765,7 @@ int main() {
   TestQ8Rows();
   TestDistantRows();
   TestCounters();
+  TestReaderRows();
   if (failures != 0) {
     std::fprintf(stderr, "%d failures\n", failures);
     return 1;

@@ -440,6 +440,7 @@ add_library(gufo_core STATIC
   src/formats/gguf/cpp/gguf_reader.cpp
   src/formats/gguf/cpp/gguf_identity.cpp
   src/runtime/constraint/json_constraint.cpp
+  src/runtime/constraint/json_constraint_forced.cpp
   src/runtime/constraint/json_tool_syntax.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
@@ -856,6 +857,13 @@ function(gufo_qwen3_asr_register_tests)
   add_test(NAME qwen3_asr_decode_test COMMAND qwen3_asr_decode_test)
   set_tests_properties(qwen3_asr_decode_test PROPERTIES
     LABELS "cpu;models;qwen3-asr;audio;correctness")
+
+  add_executable(qwen3_asr_live_text_test
+    ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/live_text_test.cpp)
+  target_link_libraries(qwen3_asr_live_text_test PRIVATE gufo_qwen3_asr)
+  add_test(NAME qwen3_asr_live_text_test COMMAND qwen3_asr_live_text_test)
+  set_tests_properties(qwen3_asr_live_text_test PROPERTIES
+    LABELS "cpu;models;qwen3-asr;correctness")
 
   add_executable(qwen3_asr_prompt_test
     ${PROJECT_SOURCE_DIR}/src/models/qwen3_asr/tests/prompt_test.cpp)
@@ -1814,6 +1822,23 @@ endfunction()
   add_test(NAME qwen3_tts_audio_api_test COMMAND qwen3_tts_audio_api_test)
   set_tests_properties(qwen3_tts_audio_api_test PROPERTIES
     LABELS "cpu;models;qwen3-tts;server;api;audio;quality")
+
+  # Built everywhere, so check-pr can name it; elsewhere the predictor is a
+  # stub whose Supported() is false, and the test skips.
+  add_executable(qwen3_tts_predictor_cpu_test
+    tests/models/qwen3_tts/predictor_cpu_test.cpp
+    src/models/qwen3_tts/npu/predictor_cpu.cpp)
+  target_include_directories(qwen3_tts_predictor_cpu_test PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(qwen3_tts_predictor_cpu_test PRIVATE gufo_platform Threads::Threads)
+  if(NOT WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set_source_files_properties(src/models/qwen3_tts/npu/predictor_cpu.cpp PROPERTIES COMPILE_OPTIONS
+      "-mavx2;-mfma;-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-O3")
+  endif()
+  add_test(NAME qwen3_tts_predictor_cpu_test COMMAND qwen3_tts_predictor_cpu_test)
+  set_tests_properties(qwen3_tts_predictor_cpu_test PROPERTIES
+    LABELS "cpu;models;qwen3-tts;npu"
+    SKIP_RETURN_CODE 77)
 
   add_executable(qwen3_tts_audio_test
     tests/models/qwen3_tts/audio_test.cpp)

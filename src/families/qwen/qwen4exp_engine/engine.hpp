@@ -7,6 +7,7 @@
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/sampling.hpp>
 #include <gufo/ext/session_mode.hpp>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,6 +121,9 @@ public:
   /// Whether the token's text is only spaces and tabs.
   [[nodiscard]] bool IsBlankToken(std::int32_t token) const;
   [[nodiscard]] std::int32_t EosToken() const noexcept;
+  [[nodiscard]] std::int32_t ThinkEndToken() const noexcept {
+    return think_end_token_;
+  }
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
@@ -203,6 +207,7 @@ private:
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+  std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
   [[nodiscard]] std::uint8_t TokenShape(std::int32_t token) const;
   mutable std::once_flag token_shapes_once_;
@@ -438,6 +443,14 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// Appends lossless grammar-implied literal tokens within `grammar_cap`.
+  bool AppendGrammarDraft(PendingDecode& pending,
+                          const sampling::SamplerState& sampler,
+                          bool stop_at_eos, std::size_t minimum = 1);
+  /// Grammar tokens (0 .. available) worth verifying after DFlash2 drafts.
+  [[nodiscard]] std::size_t D2GrammarRows(PendingDecode& pending,
+                                          const sampling::SamplerState& sampler,
+                                          std::size_t available) const;
   bool FinishDecode(const DecodeRequest& request, const PendingDecode& pending,
                     std::string* error_msg);
 
@@ -460,6 +473,19 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
+  /// Cached position of the first `</think>` committed in the current request
+  /// (at or after `lookup_`'s `request_start`), recomputed lazily from
+  /// `tokens_` so snapshots need no extra state.
+  [[nodiscard]] std::size_t SampledLookupSourceEnd();
+  void ResetThinkCloseCache() noexcept {
+    think_scan_request_start_ = speculative::PromptLookup<>::kNoState;
+    think_scan_pos_ = 0;
+    think_close_pos_ = std::numeric_limits<std::size_t>::max();
+  }
+  std::size_t think_close_pos_{std::numeric_limits<std::size_t>::max()};
+  std::size_t think_scan_pos_{0};
+  std::uint32_t think_scan_request_start_{
+      speculative::PromptLookup<>::kNoState};
   /// Verification rows (anchor included) the next copy-only cycle of a
   /// greedy session decoding alone may use; 0 before the first. A copy
   /// accepted whole at this width doubles it up to max_copy_rows(); any
@@ -498,11 +524,23 @@ private:
   Dflash2Calibration d2_cal_sampled_{model_->traits().dflash2_policy(), true};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
+  /// P(every DFlash2 draft survives | its calibrated estimate), observed on
+  /// cycles that verify grammar tokens after the drafts.
+  Dflash2Calibration d2_chain_cal_{Dflash2ChainPrior()};
+  Dflash2Calibration d2_chain_cal_sampled_{Dflash2ChainPrior()};
+  /// The same when the last draft is the drafter's own choice (ending a
+  /// string, picking a value): observed over / estimated survivals, recent
+  /// cycles weighing most, since such guesses succeed or fail by context.
+  Dflash2ChainRatio d2_free_{}, d2_free_sampled_{};
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
     d2_cal_sampled_ =
         Dflash2Calibration{model_->traits().dflash2_policy(), true};
     d2_rate_sampled_ = Dflash2Rate{d2_costs_};
+    d2_chain_cal_sampled_ = Dflash2Calibration{Dflash2ChainPrior()};
+    d2_free_sampled_ = Dflash2ChainRatio{};
+    // Whether the drafter guesses where a value ends depends on the request.
+    d2_free_ = Dflash2ChainRatio{};
   }
   [[nodiscard]] bool D2Enabled() const noexcept {
     return d2_.memory != nullptr;

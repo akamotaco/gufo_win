@@ -26,7 +26,7 @@ set(gufo_pr_targets
   heap_placement_test
   admission_memory_test
   platform_publish_test platform_prefault_test platform_mapped_file_test
-  platform_fs_test platform_library_test npu_test npu_host_ops_test
+  platform_fs_test platform_cpu_topology_test platform_library_test npu_test npu_host_ops_test
   logit_sampler_test ggml_dequant_test
   generation_parse_test logprobs_test sampling_test sampling_parity_test image_api_test sdapi_test
   openai_chat_test http_server_test http_server_signals_test trace_test
@@ -44,10 +44,11 @@ set(gufo_pr_targets
   minimax_h3_sampling_test qwen27b_continuation_identity_test qwen27b_continuation_layout_test
   qwen27b_prefill_groups_test qwen38_flash_next_config_test qwen38_flash_next_continuation_identity_test
   qwen38_flash_next_mtp_sampling_test qwen38_flash_next_probe_test qwen3_asr_audio_api_test
-  qwen3_asr_config_test qwen3_asr_decode_test qwen3_reranker_probe_test qwen3_reranker_prompt_test
-  qwen3_tts_audio_api_test qwen3_tts_config_test qwen4_35b_a3b_probe_test
-  qwen_chat_template_test qwen_image_21_lora_test qwen_image_21_test qwen_image_21_weights_test
-  qwen_tokenizer_test video_api_test video_jobs_reference_test video_request_test
+  qwen3_asr_config_test qwen3_asr_decode_test qwen3_asr_live_text_test qwen3_reranker_probe_test
+  qwen3_reranker_prompt_test qwen3_tts_audio_api_test qwen3_tts_config_test
+  qwen3_tts_predictor_cpu_test qwen4_35b_a3b_probe_test qwen_chat_template_test
+  qwen_image_21_lora_test qwen_image_21_test qwen_image_21_weights_test qwen_tokenizer_test
+  video_api_test video_jobs_reference_test video_request_test
   # END GENERATED MODEL PR TARGETS
 )
 set(gufo_pr_tests ${gufo_pr_targets})
