@@ -96,6 +96,101 @@ std::string ToLower(std::string_view s) {
   return out;
 }
 
+std::string_view TrimAscii(std::string_view s) {
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() &&
+         std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  unsigned char diff = 0;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+  }
+  return diff == 0;
+}
+
+const std::vector<std::string>& ConfiguredApiKeys() {
+  static const std::vector<std::string> keys = [] {
+    std::vector<std::string> out;
+    const auto parse = [&](const char* env_val) {
+      if (env_val == nullptr || *env_val == '\0') {
+        return;
+      }
+      std::string_view rest(env_val);
+      while (!rest.empty()) {
+        const std::size_t sep = rest.find_first_of(",;\r\n");
+        const std::string_view part =
+            TrimAscii(sep == std::string_view::npos ? rest : rest.substr(0, sep));
+        if (!part.empty()) {
+          out.emplace_back(part);
+        }
+        if (sep == std::string_view::npos) {
+          break;
+        }
+        rest.remove_prefix(sep + 1);
+      }
+    };
+    parse(std::getenv("GUFO_API_KEYS"));
+    parse(std::getenv("GUFO_API_KEY"));
+    return out;
+  }();
+  return keys;
+}
+
+bool IsPublicProbeRoute(const HttpRequest& req) {
+  return req.method == "GET" &&
+         (req.path == "/" || req.path == "/health" ||
+          req.path == "/v1/health" || req.path == "/healthz" ||
+          req.path == "/ready" || req.path == "/v1/ready" ||
+          req.path == "/readyz");
+}
+
+bool IsAuthorizedRequest(const HttpRequest& req) {
+  const auto& keys = ConfiguredApiKeys();
+  if (keys.empty() || IsPublicProbeRoute(req)) {
+    return true;
+  }
+  std::string_view supplied;
+  for (const auto& [name, value] : req.headers) {
+    const std::string lower = ToLower(name);
+    if (lower == "authorization") {
+      const std::string_view v = TrimAscii(value);
+      if (v.size() >= 7 && ToLower(v.substr(0, 7)) == "bearer ") {
+        supplied = TrimAscii(v.substr(7));
+        if (!supplied.empty()) {
+          break;
+        }
+      }
+    } else if (lower == "x-api-key") {
+      const std::string_view v = TrimAscii(value);
+      if (!v.empty()) {
+        supplied = v;
+        break;
+      }
+    }
+  }
+  if (supplied.empty()) {
+    return false;
+  }
+  bool matched = false;
+  for (const auto& key : keys) {
+    if (ConstantTimeEquals(supplied, key)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
 bool HasHeader(const HttpResponse& response, std::string_view name) {
   const std::string lowered = ToLower(name);
   return std::ranges::any_of(response.headers, [&](const auto& header) {
@@ -148,10 +243,10 @@ std::vector<std::pair<std::string, std::string>> BuildResponseHeaders(
   out.emplace_back("Access-Control-Allow-Origin", "*");
   out.emplace_back("Access-Control-Allow-Methods",
                    "GET, POST, DELETE, OPTIONS");
-  // Authorization is accepted (and ignored) so browser SDKs that always send
-  // it still pass their CORS preflight.
+  // Allow standard OpenAI Bearer and Anthropic x-api-key auth headers across
+  // CORS preflights.
   out.emplace_back("Access-Control-Allow-Headers",
-                   "Content-Type, Authorization, Range");
+                   "Content-Type, Authorization, x-api-key, Range");
   for (const auto& header : resp.headers) {
     out.push_back(header);
   }
@@ -1524,7 +1619,12 @@ void HttpServer::run(bool handle_signals) {
           (host_.find(':') == std::string::npos ? host_ : "[" + host_ + "]") +
           ":" + std::to_string(port_) +
           " max_connections=" + std::to_string(options_.max_connections) +
-          " max_body_bytes=" + std::to_string(options_.max_request_body_bytes));
+          " max_body_bytes=" + std::to_string(options_.max_request_body_bytes) +
+          " auth=" +
+          (ConfiguredApiKeys().empty()
+               ? std::string("off")
+               : "api_key(" + std::to_string(ConfiguredApiKeys().size()) +
+                     ")"));
   if (server_ != nullptr) {
     (void)gufo_http_server_run(server_);
   }
@@ -1866,6 +1966,10 @@ void HttpServer::dispatch_request(const GufoHttpRequestView& view,
                  "internal_error", "server_exception");
     } else if (req.method == "OPTIONS") {
       resp = {.status = 204, .reason = "No Content"};
+    } else if (!IsAuthorizedRequest(req)) {
+      resp = Err(401, "Unauthorized", "invalid or missing API key",
+                 "authentication_error", "invalid_api_key");
+      resp.headers.emplace_back("WWW-Authenticate", "Bearer");
     } else {
       traced = Trace::Enabled() && IsTracedRoute(req);
       if (traced) {
