@@ -1,0 +1,99 @@
+{
+  "schema": 1,
+  "name": "gemma4_fitq",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.46",
+  "entry": "gemma4_fitq_register",
+  "registration_target": "gufo_gemma4_fitq",
+  "depends": [
+    "gemma4"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "gemma4-fitq",
+      "capability": "text_generation",
+      "keys": [
+        "manifest:fitq-gemma4",
+        "manifest:fitq-Gemma4ForConditionalGeneration"
+      ],
+      "model_ids": [
+        "gemma-4-26B-A4B-it-fitq"
+      ],
+      "speculative": [
+        "mtp"
+      ],
+      "target": "gufo_gemma4_fitq_hip",
+      "entry": "gemma4_fitq_provider_register",
+      "serving": {
+        "draft_options": {
+          "mtp": "--mtp-model"
+        }
+      }
+    }
+  ],
+  "options": [
+    {
+      "name": "--mtp-model",
+      "type": "path",
+      "commands": ["serve", "bench", "prompt"],
+      "providers": ["gemma4-fitq"],
+      "help": "gemma4-assistant MTP drafter GGUF for --speculative mtp"
+    },
+    {
+      "name": "--draft-calibration",
+      "type": "string",
+      "commands": ["serve", "bench", "prompt", "chat"],
+      "providers": ["gemma4-fitq"],
+      "help": "Where the calibrated policy learns: shared or request (exact seeded replay; default: shared)"
+    },
+    {
+      "name": "--draft-trace",
+      "type": "path",
+      "commands": ["serve", "bench", "prompt", "chat"],
+      "providers": ["gemma4-fitq"],
+      "help": "Append one JSON line per MTP verification cycle to this file"
+    },
+    {
+      "name": "--prefill-weights",
+      "type": "string",
+      "commands": ["serve", "bench", "prompt", "chat"],
+      "providers": ["gemma4-fitq"],
+      "help": "Prefill copies of the projections: off, compact or decoded (default: off)"
+    },
+    {
+      "name": "--image-tokens",
+      "type": "integer",
+      "commands": ["serve", "prompt", "chat"],
+      "providers": ["gemma4-fitq"],
+      "help": "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280)"
+    }
+  ],
+  "targets": {
+    "gufo_gemma4_fitq": {
+      "requires": []
+    },
+    "gufo_gemma4_fitq_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gemma4_fitq_format_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gemma4_fitq_ops_test": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": []
+}
