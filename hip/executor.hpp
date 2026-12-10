@@ -277,10 +277,11 @@ private:
   /// rows on models whose prefill runs with binary16 activations
   /// (half_prefill_). Returns null at small-batch widths.
   const void* Quantize(const float* x, std::uint32_t rows, std::uint32_t cols);
-  /// Routed experts of layer `l` for the n rows of the attention residual
-  /// x_ and their expert input moe_h_: routing weights in moe_weights_,
-  /// every slot's output in moe_out_ (mixed by MoeFinish).
-  void Experts(const DeviceLayer& l, std::uint32_t n, hipStream_t stream);
+  /// Routed experts of layer `layer_idx` for the n rows of the attention
+  /// residual x_ and their expert input moe_h_: routing weights in
+  /// moe_weights_, every slot's output in moe_out_ (mixed by MoeFinish).
+  void Experts(const DeviceLayer& l, std::uint32_t layer_idx, std::uint32_t n,
+               hipStream_t stream);
   /// Prefill route of Experts: binary16 expert GEMMs over rows compacted
   /// by expert. Returns false when a weight format lacks that route.
   bool PrefillExperts(const DeviceLayer& l, std::uint32_t n,

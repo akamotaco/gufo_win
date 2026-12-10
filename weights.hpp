@@ -17,6 +17,10 @@ namespace gufo::models::gemma4 {
 /// reduction dimension, `rows` (ne[1]) the output dimension and `experts`
 /// (ne[2]) the number of stacked expert matrices.
 struct TensorRef {
+  /// Sentinel `shard` value indicating `data` points to host memory directly
+  /// rather than a GGUF-mapped shard offset.
+  static constexpr std::uint32_t kHostShard = 0xffffffffU;
+
   const void* data{nullptr};
   core::GgmlType type{core::GgmlType::kF32};
   std::uint64_t cols{0};

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "hip/external_experts.hpp"
 #include "hip/moe.hpp"
 #include "prefill_weights.hpp"
 #include "weights.hpp"
@@ -79,6 +80,16 @@ public:
       std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
       std::string* error_msg = nullptr);
 
+  /// Uploads an external-format target whose tensors carry `kHostShard`
+  /// pointers (with optional external routed experts and optional GGUF MTP
+  /// drafter).
+  [[nodiscard]] static std::unique_ptr<DeviceModel> UploadExternal(
+      const ModelWeights& weights,
+      std::shared_ptr<ExternalExperts> external_experts,
+      const DraftWeights* draft, const core::GgufReader* draft_reader,
+      std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
+      std::string* error_msg = nullptr);
+
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] std::uint32_t vocab_size() const noexcept { return vocab_; }
   [[nodiscard]] const DeviceTensor& token_embd() const noexcept {
@@ -129,9 +140,20 @@ public:
   /// Whether prefill runs on binary16 activations: expert models, and dense
   /// models whose every projection has a binary16 prefill GEMM.
   [[nodiscard]] bool half_prefill() const noexcept { return half_prefill_; }
+  /// Optional external routed expert backend (null for native GGUF experts).
+  [[nodiscard]] ExternalExperts* external_experts() const noexcept {
+    return external_experts_.get();
+  }
 
 private:
   DeviceModel() = default;
+
+  [[nodiscard]] static std::unique_ptr<DeviceModel> UploadImpl(
+      const ModelWeights& weights, const core::GgufReader* reader,
+      std::shared_ptr<ExternalExperts> external_experts,
+      const DraftWeights* draft, const core::GgufReader* draft_reader,
+      std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
+      std::string* error_msg);
 
   Config config_;
   std::uint32_t vocab_{0};
@@ -145,6 +167,7 @@ private:
   std::vector<std::uint32_t> draft_head_rows_;
   std::size_t draft_row_bytes_{0};
   std::vector<void*> allocations_;
+  std::shared_ptr<ExternalExperts> external_experts_;
   std::size_t bytes_{0};
   std::size_t max_cols_{0};
   std::size_t max_half_cols_{0};

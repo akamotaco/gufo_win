@@ -76,7 +76,7 @@ PrefillLayout ChoosePrefillLayout(PrefillWeights mode, ExpertFormat format,
 constexpr std::size_t kTailMargin = 4096;
 
 struct Uploader {
-  hip::WeightUpload& stager;
+  hip::WeightUpload* stager;
   const hip::WeightAllocator& weights;
   std::vector<void*>& allocations;
   std::size_t& bytes;
@@ -125,7 +125,14 @@ struct Uploader {
     if (ptr == nullptr) {
       return d;
     }
-    if (!stager.Copy(shard_base + t.shard, t.file_offset, size, ptr, error)) {
+    if (t.shard == TensorRef::kHostShard) {
+      if (hipMemcpy(ptr, t.data, size, hipMemcpyHostToDevice) != hipSuccess) {
+        Fail("host upload failed for " + std::string(t.name));
+        return d;
+      }
+    } else if (stager == nullptr ||
+               !stager->Copy(shard_base + t.shard, t.file_offset, size, ptr,
+                             error)) {
       Fail("upload failed for " + std::string(t.name));
       return d;
     }
@@ -178,8 +185,15 @@ struct Uploader {
     auto view = views.begin();
     std::size_t at = 0;
     for (const TensorRef* t : parts) {
-      if (!stager.Copy(shard_base + t->shard, t->file_offset, t->SizeBytes(),
-                       ptr + at, error)) {
+      if (t->shard == TensorRef::kHostShard) {
+        if (hipMemcpy(ptr + at, t->data, t->SizeBytes(),
+                      hipMemcpyHostToDevice) != hipSuccess) {
+          Fail("host upload failed for " + std::string(t->name));
+          return d;
+        }
+      } else if (stager == nullptr ||
+                 !stager->Copy(shard_base + t->shard, t->file_offset,
+                               t->SizeBytes(), ptr + at, error)) {
         Fail("upload failed for " + std::string(t->name));
         return d;
       }
@@ -294,11 +308,35 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const DraftWeights* draft, const core::GgufReader* draft_reader,
     std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
     std::string* error_msg) {
+  return UploadImpl(weights, &reader, nullptr, draft, draft_reader, draft_order,
+                    prefill_weights, error_msg);
+}
+
+std::unique_ptr<DeviceModel> DeviceModel::UploadExternal(
+    const ModelWeights& weights,
+    std::shared_ptr<ExternalExperts> external_experts,
+    const DraftWeights* draft, const core::GgufReader* draft_reader,
+    std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
+    std::string* error_msg) {
+  return UploadImpl(weights, nullptr, std::move(external_experts), draft,
+                    draft_reader, draft_order, prefill_weights, error_msg);
+}
+
+std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
+    const ModelWeights& weights, const core::GgufReader* reader,
+    std::shared_ptr<ExternalExperts> external_experts,
+    const DraftWeights* draft, const core::GgufReader* draft_reader,
+    std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
+    std::string* error_msg) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = weights.config;
   m->vocab_ = weights.vocab_size;
-  const auto regions = reader.GetMappedRegions();
-  std::vector<core::GgufMappedRegion> shards(regions.begin(), regions.end());
+  m->external_experts_ = std::move(external_experts);
+  std::vector<core::GgufMappedRegion> shards;
+  if (reader != nullptr) {
+    const auto regions = reader->GetMappedRegions();
+    shards.assign(regions.begin(), regions.end());
+  }
   const auto shard_count = static_cast<std::uint32_t>(shards.size());
   if (draft != nullptr) {
     if (draft_reader == nullptr) {
@@ -310,19 +348,60 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const auto extra = draft_reader->GetMappedRegions();
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
-  auto stager = hip::WeightUpload::Create(shards, error_msg);
-  if (!stager) {
-    return nullptr;
+  std::unique_ptr<hip::WeightUpload> stager;
+  if (!shards.empty()) {
+    stager = hip::WeightUpload::Create(shards, error_msg);
+    if (!stager) {
+      return nullptr;
+    }
   }
-  // The placement is decided once, from the mapped files: they hold every
-  // tensor this upload copies.
+  // The placement is decided once, from the mapped files plus any host-owned
+  // external tensors and external experts.
   std::uint64_t file_bytes = 0;
   for (const auto& shard : shards) {
     file_bytes += shard.size;
   }
+  if (reader == nullptr) {
+    auto add_host = [&](const TensorRef& t) {
+      if (!t.empty() && t.shard == TensorRef::kHostShard) {
+        file_bytes += t.SizeBytes();
+      }
+    };
+    add_host(weights.token_embd);
+    if (!weights.TiedOutput()) {
+      add_host(weights.output);
+    }
+    add_host(weights.output_norm);
+    for (const auto& l : weights.layers) {
+      add_host(l.attn_norm);
+      add_host(l.attn_q);
+      add_host(l.attn_k);
+      add_host(l.attn_v);
+      add_host(l.attn_q_norm);
+      add_host(l.attn_k_norm);
+      add_host(l.attn_output);
+      add_host(l.post_attn_norm);
+      add_host(l.ffn_norm);
+      add_host(l.ffn_gate);
+      add_host(l.ffn_up);
+      add_host(l.ffn_down);
+      add_host(l.post_ffn_norm);
+      add_host(l.router);
+      add_host(l.router_scale);
+      add_host(l.pre_ffn_norm_2);
+      add_host(l.post_ffn_norm_1);
+      add_host(l.post_ffn_norm_2);
+      add_host(l.gate_up_exps);
+      add_host(l.down_exps);
+      add_host(l.down_exps_scale);
+    }
+  }
+  if (m->external_experts_) {
+    file_bytes += m->external_experts_->ResidentBytes();
+  }
   const hip::WeightAllocator placement(file_bytes);
-  Uploader up{*stager,   placement,    m->allocations_,
-              m->bytes_, m->max_cols_, error_msg};
+  Uploader up{stager.get(), placement,    m->allocations_,
+              m->bytes_,    m->max_cols_, error_msg};
   m->token_embd_ = up.Copy(weights.token_embd);
   m->output_ = weights.TiedOutput() ? m->token_embd_ : up.Copy(weights.output);
   m->output_norm_ = up.Copy(weights.output_norm);
@@ -364,8 +443,11 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     }
     m->has_draft_ = true;
   }
-  if (!up.ok || !stager->Finish(error_msg)) {
+  if (!up.ok || (stager && !stager->Finish(error_msg))) {
     return nullptr;
+  }
+  if (m->external_experts_) {
+    m->bytes_ += m->external_experts_->ResidentBytes();
   }
   m->max_half_cols_ = up.max_half_cols;
   m->half_prefill_ = m->config_.HasExperts();

@@ -993,11 +993,14 @@ void Executor::Forward(std::span<const Segment> segments,
             half ? x_half_ : Quantize(attn_, n, c.QDim(l)), n, o_,
             attn_pack.hi != nullptr);
     // Expert layers also normalize the attention residual for the experts.
-    const bool moe = !L.gate_up_exps.empty();
+    const bool moe =
+        !L.gate_up_exps.empty() || model_.external_experts() != nullptr;
     const bool dense_half_only = !L.ffn_gate_up.empty()
                                      ? half_only({&L.ffn_gate_up})
                                      : half_only({&L.ffn_gate, &L.ffn_up});
-    const bool experts_half_only = half && moe && HalfExperts(L, c);
+    const bool experts_half_only =
+        half && moe &&
+        (model_.external_experts() != nullptr || HalfExperts(L, c));
     const bool dense_fp32 =
         fp32_input({&L.ffn_gate_up, &L.ffn_gate, &L.ffn_up});
     // At decode widths the norm packs h_ for a WMMA [gate | up] (or gate).
@@ -1022,7 +1025,7 @@ void Executor::Forward(std::span<const Segment> segments,
     if (concurrent) {
       HIP_CHECK(hipEventRecord(expert_fork_, stream_));
       HIP_CHECK(hipStreamWaitEvent(expert_stream_, expert_fork_, 0));
-      Experts(L, n, expert_stream_);
+      Experts(L, l, n, expert_stream_);
       HIP_CHECK(hipEventRecord(expert_join_, expert_stream_));
     }
     const void* gq = nullptr;
@@ -1100,7 +1103,7 @@ void Executor::Forward(std::span<const Segment> segments,
       if (concurrent) {
         HIP_CHECK(hipStreamWaitEvent(stream_, expert_join_, 0));
       } else {
-        Experts(L, n, stream_);
+        Experts(L, l, n, stream_);
       }
       MoeFinishArgs finish{};
       finish.dense = o_;
@@ -1231,8 +1234,8 @@ bool HalfExperts(const DeviceLayer& l, const Config& c) {
 
 }  // namespace
 
-void Executor::Experts(const DeviceLayer& l, std::uint32_t n,
-                       hipStream_t stream) {
+void Executor::Experts(const DeviceLayer& l, std::uint32_t layer_idx,
+                       std::uint32_t n, hipStream_t stream) {
   const Config& c = model_.config();
   const std::uint32_t d = c.hidden_size;
   const std::uint32_t used = c.experts_used;
@@ -1272,6 +1275,17 @@ void Executor::Experts(const DeviceLayer& l, std::uint32_t n,
   }
   MoeRoute(route, stream);
   route.raw_logits = false;
+  if (ExternalExperts* ext = model_.external_experts(); ext != nullptr) {
+    if (grouped) {
+      ext->Decode(layer_idx, moe_h_, moe_ids_, moe_rows_token_, moe_rows_slot_,
+                  static_cast<float*>(moe_act_), moe_out_, n, used, stream);
+    } else {
+      ext->Prefill(layer_idx, moe_x_half_, moe_ids_, moe_counts_, moe_bounds_,
+                   moe_cursors_, moe_rows_token_, moe_rows_slot_, moe_act_,
+                   moe_out_, n, used, stream);
+    }
+    return;
+  }
   if (grouped || !PrefillExperts(l, n, stream)) {
     // Grouped FP32 projections; a prefill whose formats lack the binary16
     // route runs them over 16-row pieces.

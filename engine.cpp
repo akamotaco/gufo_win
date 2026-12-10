@@ -239,22 +239,52 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   m->weights_ = std::make_unique<ModelWeights>(std::move(*weights));
+  m->tokenizer_ = Tokenizer::CreateFromGguf(*m->reader_, &error);
+  if (!m->tokenizer_) {
+    Fail(error_msg, error);
+    return nullptr;
+  }
+  return FinishLoad(std::move(m), options, nullptr, nullptr, error_msg);
+}
+
+std::shared_ptr<Model> Model::LoadExternal(ExternalModelSource source,
+                                           const ModelOptions& options,
+                                           std::string* error_msg) {
+  std::shared_ptr<Model> m(new Model());
+  m->options_ = options;
+  if (options.prefill_chunk == 0 || options.max_logit_rows == 0) {
+    Fail(error_msg, "gemma4 model options must be positive");
+    return nullptr;
+  }
+  if (!source.tokenizer) {
+    Fail(error_msg, "gemma4 external model source requires a tokenizer");
+    return nullptr;
+  }
+  m->snapshot_memory_ = std::make_shared<SnapshotMemory>();
+  m->external_name_ = std::move(source.model_name);
+  m->weights_ = std::make_unique<ModelWeights>(std::move(source.weights));
+  m->tokenizer_ = std::move(source.tokenizer);
+  return FinishLoad(std::move(m), options, std::move(source.external_experts),
+                    &source.host_owner, error_msg);
+}
+
+std::shared_ptr<Model> Model::FinishLoad(
+    std::shared_ptr<Model> m, const ModelOptions& options,
+    std::shared_ptr<rocm::ExternalExperts> external_experts,
+    std::shared_ptr<void>* host_owner, std::string* error_msg) {
+  std::string error;
   // 0 asks for the model's native context, as `gufo serve --context 0`.
   if (m->options_.max_context == 0) {
     m->options_.max_context = m->weights_->config.context_length;
   }
   if (m->options_.max_context == 0) {
-    Fail(error_msg, "gemma4 GGUF has no native context length; pass --context");
+    Fail(error_msg,
+         "gemma4 model has no native context length; pass --context");
     return nullptr;
   }
   if (options.max_context > m->weights_->config.context_length) {
     Fail(error_msg, "requested context exceeds the model's native " +
                         std::to_string(m->weights_->config.context_length));
-    return nullptr;
-  }
-  m->tokenizer_ = Tokenizer::CreateFromGguf(*m->reader_, &error);
-  if (!m->tokenizer_) {
-    Fail(error_msg, error);
     return nullptr;
   }
   if (!options.mtp_model_path.empty()) {
@@ -301,9 +331,18 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       m->draft_weights_ && m->weights_->config.HasExperts()
           ? DraftHeadOrder(*m->tokenizer_)
           : std::vector<TokenId>{};
-  m->device_ = rocm::DeviceModel::Upload(
-      *m->weights_, *m->reader_, m->draft_weights_.get(),
-      m->draft_reader_.get(), draft_order, options.prefill_weights, &error);
+  if (m->reader_) {
+    m->device_ = rocm::DeviceModel::Upload(
+        *m->weights_, *m->reader_, m->draft_weights_.get(),
+        m->draft_reader_.get(), draft_order, options.prefill_weights, &error);
+  } else {
+    m->device_ = rocm::DeviceModel::UploadExternal(
+        *m->weights_, std::move(external_experts), m->draft_weights_.get(),
+        m->draft_reader_.get(), draft_order, options.prefill_weights, &error);
+  }
+  if (host_owner != nullptr) {
+    host_owner->reset();
+  }
   if (!m->device_) {
     Fail(error_msg, error);
     return nullptr;
@@ -378,7 +417,11 @@ std::size_t Model::SessionRingSlots() const noexcept {
 }
 
 std::string Model::ModelName() const {
-  const auto name = reader_->GetMetadataString("general.name");
+  if (!external_name_.empty()) {
+    return external_name_;
+  }
+  const auto name = reader_ ? reader_->GetMetadataString("general.name")
+                            : std::optional<std::string_view>{};
   return name ? std::string(*name) : std::string("gemma4");
 }
 

@@ -23,6 +23,7 @@
 #include "prefill_weights.hpp"
 #include "prompt_lookup.hpp"
 #include "tokenizer.hpp"
+#include "weights.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -30,14 +31,25 @@ class GgufReader;
 
 namespace gufo::models::gemma4 {
 
-struct ModelWeights;
-struct DraftWeights;
 namespace rocm {
 class DeviceModel;
 class Executor;
+class ExternalExperts;
 struct DraftHead;
 struct KvCache;
 }  // namespace rocm
+
+/// External-format model payload (e.g. FITQ) passed into Model::LoadExternal.
+/// `host_owner` keeps host buffers referenced by `weights` (`kHostShard`)
+/// alive until device upload completes, and is released immediately after.
+struct ExternalModelSource {
+  std::string model_name;
+  std::string artifact_fingerprint;
+  ModelWeights weights;
+  std::unique_ptr<Tokenizer> tokenizer;
+  std::shared_ptr<rocm::ExternalExperts> external_experts;
+  std::shared_ptr<void> host_owner;
+};
 
 /// Draft tokens per cycle when the caller sets none: the longest chain, which
 /// the calibrated policy shortens by itself (rows cost little up to 16).
@@ -175,6 +187,13 @@ public:
       const std::string& model_path, const ModelOptions& options,
       std::string* error_msg = nullptr);
 
+  /// Loads a model from an external weight format (`kHostShard` dense weights +
+  /// optional external routed experts) while keeping full support for GGUF MTP
+  /// drafters, vision sidecars and component-cache sessions.
+  [[nodiscard]] static std::shared_ptr<Model> LoadExternal(
+      ExternalModelSource source, const ModelOptions& options,
+      std::string* error_msg = nullptr);
+
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       std::uint32_t max_context, std::string* error_msg = nullptr);
 
@@ -219,7 +238,13 @@ public:
 private:
   Model();
 
+  static std::shared_ptr<Model> FinishLoad(
+      std::shared_ptr<Model> m, const ModelOptions& options,
+      std::shared_ptr<rocm::ExternalExperts> external_experts,
+      std::shared_ptr<void>* host_owner, std::string* error_msg);
+
   ModelOptions options_;
+  std::string external_name_;
   std::shared_ptr<core::GgufReader> reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::shared_ptr<core::GgufReader> draft_reader_;

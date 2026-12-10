@@ -945,10 +945,9 @@ void SetError(std::string* error, std::string message) {
   }
 }
 
-}  // namespace
-
-std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
-    const ext::TextRunnerOptions& options, std::string* error) {
+std::shared_ptr<ext::TextModelRunner> CreateGemma4RunnerImpl(
+    const ext::TextRunnerOptions& options, const ExternalModelLoader* loader,
+    std::string* error) {
   const auto& speculative = options.speculative;
   const bool mtp = speculative.backend == ext::TextSpeculativeBackend::kMtp;
   if (speculative.backend != ext::TextSpeculativeBackend::kDisabled && !mtp) {
@@ -979,7 +978,19 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
     return nullptr;
   }
   std::string load_error;
-  auto model = Model::Load(options.model_path, model_options, &load_error);
+  std::string external_fingerprint;
+  std::shared_ptr<Model> model;
+  if (loader != nullptr) {
+    auto source = (*loader)(options.model_path, model_options, &load_error);
+    if (!source) {
+      SetError(error, "Failed to load Gemma 4 external model: " + load_error);
+      return nullptr;
+    }
+    external_fingerprint = source->artifact_fingerprint;
+    model = Model::LoadExternal(std::move(*source), model_options, &load_error);
+  } else {
+    model = Model::Load(options.model_path, model_options, &load_error);
+  }
   if (model == nullptr) {
     SetError(error, "Failed to create Gemma 4 model: " + load_error);
     return nullptr;
@@ -1010,9 +1021,18 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
   std::string draft = options.disk_cache.draft_model_artifact_fingerprint;
   if (!options.disk_cache.directory.empty()) {
     if (artifact.empty()) {
-      artifact =
-          Fingerprint(options, "Gemma 4", options.model_path, true, error);
+      if (loader != nullptr) {
+        artifact = external_fingerprint;
+      } else {
+        artifact =
+            Fingerprint(options, "Gemma 4", options.model_path, true, error);
+      }
       if (artifact.empty()) {
+        if (loader != nullptr) {
+          SetError(error,
+                   "Gemma 4 external model has no artifact fingerprint for "
+                   "disk cache");
+        }
         return nullptr;
       }
     }
@@ -1039,6 +1059,23 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
     SetError(error, e.what());
     return nullptr;
   }
+}
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  return CreateGemma4RunnerImpl(options, nullptr, error);
+}
+
+std::shared_ptr<ext::TextModelRunner> CreateGemma4ExternalTextRunner(
+    const ext::TextRunnerOptions& options, const ExternalModelLoader& loader,
+    std::string* error) {
+  if (!loader) {
+    SetError(error, "Gemma 4 external model loader is missing");
+    return nullptr;
+  }
+  return CreateGemma4RunnerImpl(options, &loader, error);
 }
 
 }  // namespace gufo::models::gemma4
