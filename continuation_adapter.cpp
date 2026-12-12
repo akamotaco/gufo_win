@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <gufo/ext/host.hpp>
+#include <gufo/ext/snapshot_copy.hpp>
+#include <gufo/ext/transfer_pool.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -143,6 +145,8 @@ public:
     // Set once the job's device copies are queued; a job left without one
     // fails when waited on.
     std::shared_ptr<const Launch> launch;
+    // Set when a restore beside decode copies on the GPU's SDMA copy engine.
+    std::optional<cache::Completion> completion;
     std::optional<TransferResult> result;
     mutable std::mutex mutex;
     bool Settled() const noexcept {
@@ -152,7 +156,8 @@ public:
     // A batched job is not ready before its batch launches.
     bool Ready() const noexcept {
       const std::lock_guard lock(mutex);
-      return result || (launch && hipEventQuery(launch->done) == hipSuccess);
+      return result || (completion && completion->Ready()) ||
+             (launch && hipEventQuery(launch->done) == hipSuccess);
     }
     TransferResult Wait() noexcept {
       // A settled job may outlive its slot: the slot settles every job
@@ -162,6 +167,14 @@ public:
         const std::lock_guard lock(mutex);
         if (result)
           return *result;
+        if (completion) {
+          result = completion->Wait();
+          completion.reset();
+          if (load && *result == TransferResult::kFailed)
+            owner->failed = true;
+          --owner->pending;
+          return *result;
+        }
       }
       owner->Flush();
       const std::lock_guard lock(mutex);
@@ -602,7 +615,7 @@ ContinuationAdapter::Piece ContinuationAdapter::PrivateRegion(
   }
 }
 cache::Completion ContinuationAdapter::Transfer(
-    State& state, bool load,
+    State& state, bool load, cache::Stream* stream,
     const std::function<void(std::vector<rocm::CopyRun>&)>& plan) {
   auto job = std::make_shared<State::Job>();
   job->owner = &state;
@@ -615,14 +628,25 @@ cache::Completion ContinuationAdapter::Transfer(
     state.jobs.push_back(job);
   }
   ++state.pending;
+  auto* engine_transfer = load && stream != nullptr
+                              ? dynamic_cast<hip::TransferStream*>(stream)
+                              : nullptr;
   try {
-    // Host copies run now; device copies join the gather batch when they
-    // can, and otherwise copy at once.
+    // Host copies run now; restores beside decode copy on the GPU's SDMA copy
+    // engine so they do not contend with running decode kernels; other device
+    // copies join the gather batch when they can, and otherwise copy at once.
     std::vector<rocm::CopyRun> runs;
     plan(runs);
     if (runs.empty()) {
       job->result = TransferResult::kSucceeded;
       --state.pending;
+    } else if (engine_transfer != nullptr && engine_transfer->OnEngine()) {
+      for (const auto& run : runs) {
+        Check(hip::CopySnapshotToDevice(run.to, run.from, run.bytes,
+                                        *engine_transfer));
+      }
+      const std::lock_guard lock(job->mutex);
+      job->completion.emplace(engine_transfer->Complete());
     } else if (runs.size() <= kBatchRuns &&
                std::ranges::all_of(runs, Gatherable)) {
       const std::lock_guard lock(state.jobs_mutex);
@@ -648,7 +672,10 @@ cache::Completion ContinuationAdapter::Transfer(
     }
   } catch (...) {
     // Buffers stay allocated until copies already queued finish.
-    (void)hipStreamSynchronize(copy_stream_);
+    if (engine_transfer != nullptr && engine_transfer->OnEngine())
+      (void)engine_transfer->Synchronize();
+    else
+      (void)hipStreamSynchronize(copy_stream_);
     job->result = TransferResult::kFailed;
     --state.pending;
     if (load)
@@ -727,7 +754,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(
     for (auto p = first; p < end; ++p)
       if (state.occupant[p % state.occupant.size()] != p)
         throw std::invalid_argument("Gemma 4 window rows left the ring");
-  return Transfer(state, false, [&](auto& runs) {
+  return Transfer(state, false, nullptr, [&](auto& runs) {
     if (bytes.empty())
       return;
     if (component.part == ContinuationPart::kTokens) {
@@ -744,7 +771,7 @@ cache::Completion ContinuationAdapter::CopyRowsOut(
 }
 cache::Completion ContinuationAdapter::CopyRowsIn(
     cache::Slot& slot, cache::ComponentId id, cache::Rows first,
-    cache::Rows end, std::span<const std::byte> bytes, cache::Stream&) {
+    cache::Rows end, std::span<const std::byte> bytes, cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
     throw std::logic_error("Gemma 4 load requires an unfailed restore");
@@ -761,7 +788,7 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
       state.coverage[id.value - 1].emplace_back(first * d.row_bytes,
                                                 end * d.row_bytes);
     }
-    return Transfer(state, true, [&](auto& runs) {
+    return Transfer(state, true, &stream, [&](auto& runs) {
       if (bytes.empty())
         return;
       if (component.part == ContinuationPart::kTokens) {
@@ -815,7 +842,7 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     std::copy_n(session.images_.begin(), metadata->images,
                 metadata->image.begin());
   }
-  return Transfer(state, false, [&](auto& runs) {
+  return Transfer(state, false, nullptr, [&](auto& runs) {
     if (bytes.empty())
       return;
     if (metadata) {
@@ -850,7 +877,7 @@ cache::Completion ContinuationAdapter::LoadPrivate(
 }
 cache::Completion ContinuationAdapter::LoadPrivatePiece(
     cache::Slot& slot, cache::ComponentId id, std::size_t offset,
-    std::span<const std::byte> bytes, cache::Stream&) {
+    std::span<const std::byte> bytes, cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
     throw std::logic_error("Gemma 4 load requires an unfailed restore");
@@ -866,7 +893,7 @@ cache::Completion ContinuationAdapter::LoadPrivatePiece(
       const std::lock_guard lock(state.jobs_mutex);
       state.coverage[id.value - 1].emplace_back(offset, offset + bytes.size());
     }
-    return Transfer(state, true, [&](auto& runs) {
+    return Transfer(state, true, &stream, [&](auto& runs) {
       if (bytes.empty())
         return;
       if (host)

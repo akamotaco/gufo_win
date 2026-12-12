@@ -89,7 +89,9 @@ void MoeRoute(const MoeRouteArgs& args, hipStream_t stream);
 /// the shape, so decode and verification rows round identically. With
 /// `geglu`, W holds fused [gate | up] rows (m even) and y[s][0..m / 2)
 /// receives gelu_tanh(gate) * up instead. `single` (every group holds one
-/// slot: one-row decode) takes a one-slot build of the same arithmetic.
+/// slot: one-row decode) takes a one-slot build of the same arithmetic;
+/// `wide` (more than 6 tokens) takes an 8-slot pass instead of 4 to avoid
+/// re-decoding weights on hot experts.
 /// Returns false without launching for unsupported shapes.
 [[nodiscard]] bool LaunchRoutedGemv(ExpertFormat format, const void* w,
                                     const std::int32_t* groups,
@@ -97,7 +99,7 @@ void MoeRoute(const MoeRouteArgs& args, hipStream_t stream);
                                     std::uint32_t x_div, float* y,
                                     std::uint32_t m, std::uint32_t k,
                                     hipStream_t stream, bool geglu = false,
-                                    bool single = false);
+                                    bool single = false, bool wide = false);
 
 /// Dense projection of `rows` (1..kMaxGroupSlots) FP32 activation rows x
 /// ([rows][k]) with LaunchRoutedGemv's arithmetic over one expert: y[r] =

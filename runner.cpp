@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
@@ -292,7 +293,7 @@ public:
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     std::optional<std::size_t> capacity;
-    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+    if (mem::MemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
       capacity = free_bytes;
     }
     // Snapshots are device allocations carved from host RAM on the APU: cap

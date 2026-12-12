@@ -431,7 +431,7 @@ void LaunchKQuantSmallBatchTyped(const void* w, const float* fp32_x, float* y,
     if constexpr (Batch >= 2 && (WType == core::GgmlType::kQ4_K ||
                                  WType == core::GgmlType::kQ5_K)) {
       if (FitsSmallBatch32BitIndices(Batch, m, k,
-                                     quant::QuantizedRowBytes(WType, k))) {
+                                     core::QuantizedRowBytes(WType, k))) {
         if constexpr (WType == core::GgmlType::kQ5_K && Batch >= 7) {
           // Q5_K from seven rows uses eight waves of four rows each.
           SmallBatchKQuantExactFp32GEMMKernel<8, Batch, 4, WType, 1, 4, true>
@@ -497,7 +497,7 @@ void LaunchKQuantSmallBatchByType(core::GgmlType type, const void* w,
           };
           if (FitsSmallBatch32BitIndices(
                   Batch, m, k,
-                  quant::QuantizedRowBytes(core::GgmlType::kQ6_K, k))) {
+                  core::QuantizedRowBytes(core::GgmlType::kQ6_K, k))) {
             launch_indices.template operator()<true>();
           } else {
             launch_indices.template operator()<false>();
@@ -615,7 +615,7 @@ void LaunchBatchedQuantGEMMPreQuantized(core::GgmlType type, const void* w,
   // BatchedQuantGEMVKernel, one warp per (row, token), which re-reads the whole
   // weight matrix once per token and is unusable at prefill batch.
   if (type != core::GgmlType::kQ8_0) {
-    if (::gufo::quant::QuantizedBlockElements(type) != 0) {
+    if (::gufo::core::QuantizedBlockElements(type) != 0) {
       LaunchKQuantWmmaGEMM(type, w, q8_1_x, y, batch, m, k, stream);
     }
     return;
@@ -666,7 +666,7 @@ bool LaunchKQuantSmallBatchDoubleStage(core::GgmlType type, const void* w,
       m > std::numeric_limits<std::uint32_t>::max() / batch ||
       k > std::numeric_limits<std::uint32_t>::max() / batch ||
       m > std::numeric_limits<std::uint32_t>::max() /
-              quant::QuantizedRowBytes(type, k)) {
+              core::QuantizedRowBytes(type, k)) {
     // 32-bit device indexing, as FitsSmallBatch32BitIndices checks up to 8.
     return false;
   }

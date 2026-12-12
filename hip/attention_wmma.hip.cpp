@@ -157,9 +157,10 @@ __global__ void __launch_bounds__((kPrefillThreads<D, kHeads, kQueryBlocks>))
   const std::uint32_t dim0 = part * kSlice;
 
   // Head groups vary fastest across the grid, so the blocks in flight read
-  // the same key positions of every KV head.
+  // the same key positions of every KV head. Schedule later (longer) query
+  // blocks first so short blocks fill the tail instead of straggling.
   const std::uint32_t head_base = blockIdx.x * kHeads;
-  const std::uint32_t query_start = blockIdx.y * kQueries;
+  const std::uint32_t query_start = (gridDim.y - 1U - blockIdx.y) * kQueries;
   const std::uint32_t gqa = a.heads / a.kv_heads;
   const std::uint32_t kv_head = head_base / gqa;
   const std::uint32_t head = head_base + rb % kHeads;

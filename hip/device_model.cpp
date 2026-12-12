@@ -7,6 +7,7 @@
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
+#include <gufo/ext/platform/prefault.hpp>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -710,7 +711,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
     }
     // Rows in `draft_order`, so a draft step can score a leading range.
     const std::size_t row_bytes =
-        quant::QuantizedRowBytes(head.type, head.cols);
+        core::QuantizedRowBytes(head.type, head.cols);
     if (draft_order.size() == head.rows && row_bytes != 0 &&
         row_bytes % 16 == 0) {
       const std::size_t size = row_bytes * head.rows;
@@ -763,6 +764,16 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
       *error_msg = "router scaling failed";
     }
     return nullptr;
+  }
+  if (reader != nullptr) {
+    for (const auto& region : reader->GetMappedRegions()) {
+      platform::ReleaseMappedPages(region.data, region.size);
+    }
+  }
+  if (draft_reader != nullptr) {
+    for (const auto& region : draft_reader->GetMappedRegions()) {
+      platform::ReleaseMappedPages(region.data, region.size);
+    }
   }
   return m;
 }

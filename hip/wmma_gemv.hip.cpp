@@ -695,14 +695,13 @@ std::optional<WmmaFormat> FormatOf(core::GgmlType type) {
 
 }  // namespace
 
-/// Q8_0 only from 2048 outputs and 4096 inputs: the shared small-batch
-/// kernel reads the shorter shapes faster at one to three rows (cold, one
-/// row: 26B-A4B 4096 x 2816 55.6 vs 62.3 us, 2048 x 2816 29.8 vs 34.2; the
-/// drafters' 1024 outputs alike), while 2816 x 8192 takes 122 vs 121 us.
+/// Q8_0 from 2048 outputs and 2048 inputs (excludes the drafter's 1024-wide
+/// layers while letting 26B-A4B's 2816-wide Q8_0 target projections use WMMA
+/// during MTP verification and batched decode).
 bool WmmaGemvSupports(core::GgmlType type, std::uint32_t m,
                       std::uint32_t k) noexcept {
   return FormatOf(type).has_value() && m > 0 && k > 0 && k % kSuper == 0 &&
-         (type != core::GgmlType::kQ8_0 || (m >= 2048 && k >= 4096));
+         (type != core::GgmlType::kQ8_0 || (m >= 2048 && k >= 2048));
 }
 
 namespace {

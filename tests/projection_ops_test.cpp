@@ -916,10 +916,10 @@ int main() {
         CheckWmmaShape(formats[f], m, k, rng);
       }
     }
-    // Q8_0 takes the WMMA projections from 2048 outputs and 4096 inputs: the
-    // 26B-A4B's attention outputs.
+    // Q8_0 takes the WMMA projections from 2048 outputs and 2048 inputs (all
+    // 26B-A4B target shapes, excluding the 1024-wide drafter layers).
     for (const auto& [m, k] : moe_wmma_shapes) {
-      if (k >= 4096) {
+      if (k >= 2048) {
         CheckWmmaShape(formats[3], m, k, rng);
       } else {
         Require(!gufo::models::gemma4::rocm::WmmaGemvSupports(GgmlType::kQ8_0,
@@ -928,6 +928,9 @@ int main() {
                     std::to_string(k));
       }
     }
+    Require(!gufo::models::gemma4::rocm::WmmaGemvSupports(GgmlType::kQ8_0,
+                                                          4096, 1024),
+            "Q8_0 WMMA should decline 4096x1024");
     CheckBf16Conversion(rng);
     CheckRepack(rng);
   });

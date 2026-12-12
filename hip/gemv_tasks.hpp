@@ -212,26 +212,41 @@ __device__ __forceinline__ float TaskQ6K(const std::uint8_t* block, int t,
 /// d * q. `odd` says the block starts two bytes past a word boundary; the
 /// nine enclosing words are loaded and the payload selected with byte
 /// alignment.
-__device__ __forceinline__ void DecodeQ8_0(const std::uint8_t* block, bool odd,
-                                           float (&w)[32]) {
+struct RawQ8_0 {
+  std::uint32_t r[9];
+};
+
+__device__ __forceinline__ RawQ8_0 LoadQ8_0(const std::uint8_t* block,
+                                            bool odd) {
   const auto* words =
       reinterpret_cast<const std::uint32_t*>(block - (odd ? 2 : 0));
-  std::uint32_t r[9];
+  RawQ8_0 raw;
 #pragma unroll
   for (int i = 0; i < 9; ++i) {
-    r[i] = words[i];
+    raw.r[i] = words[i];
   }
-  const float d = HalfBits(odd ? r[0] >> 16 : r[0]);
+  return raw;
+}
+
+__device__ __forceinline__ void DecodeQ8_0Raw(const RawQ8_0& raw, bool odd,
+                                              float (&w)[32]) {
+  const float d = HalfBits(odd ? raw.r[0] >> 16 : raw.r[0]);
   std::uint32_t qs[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    qs[i] = odd ? r[i + 1] : __builtin_amdgcn_alignbyte(r[i + 1], r[i], 2);
+    qs[i] = odd ? raw.r[i + 1]
+                : __builtin_amdgcn_alignbyte(raw.r[i + 1], raw.r[i], 2);
   }
   const auto* q = reinterpret_cast<const std::int8_t*>(qs);
 #pragma unroll
   for (int i = 0; i < 32; ++i) {
     w[i] = d * static_cast<float>(q[i]);
   }
+}
+
+__device__ __forceinline__ void DecodeQ8_0(const std::uint8_t* block, bool odd,
+                                           float (&w)[32]) {
+  DecodeQ8_0Raw(LoadQ8_0(block, odd), odd, w);
 }
 
 /// Q5_1 block (24 bytes, word aligned): d, m, 32 fifth bits, 16 nibble

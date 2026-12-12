@@ -9,6 +9,7 @@
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/platform/prefault.hpp>
 #include <gufo/ext/sha256.hpp>
 #include <mutex>
 #include <span>
@@ -544,6 +545,9 @@ struct Encoder::Impl {
       L.ffn_post_norm = Upload({T.ffn_post_norm});
     }
     Check(hipStreamSynchronize(stream));
+    for (const auto& region : reader->GetMappedRegions()) {
+      platform::ReleaseMappedPages(region.data, region.size);
+    }
     resident_bytes.store(uploaded_bytes);
     uploaded = true;
   }
@@ -587,8 +591,13 @@ const std::string& Encoder::identity() const {
   std::call_once(impl_->identity_once, [&] {
     crypto::Sha256Hasher hash;
     for (const auto& region : impl_->reader->GetMappedRegions()) {
-      hash.Update(std::span<const std::uint8_t>(
-          reinterpret_cast<const std::uint8_t*>(region.data), region.size));
+      hash.Update(std::span(static_cast<const std::uint8_t*>(region.data),
+                            region.size));
+    }
+    if (impl_->resident_bytes.load() != 0) {
+      for (const auto& region : impl_->reader->GetMappedRegions()) {
+        platform::ReleaseMappedPages(region.data, region.size);
+      }
     }
     impl_->identity = hash.FinishHex();
   });

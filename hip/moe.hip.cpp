@@ -563,15 +563,14 @@ __global__ void __launch_bounds__(kThreads)
               RowBytes<F>(k);
   for (int s0 = 0; s0 < count; s0 += kSlots) {
     float acc[kSlots];
-    const float* xs[kSlots];
+    std::uint32_t x_off[kSlots];
     int slot[kSlots];
 #pragma unroll
     for (int j = 0; j < kSlots; ++j) {
       acc[j] = 0.0F;
       slot[j] = s0 + j >= count ? -1 : kDense ? s0 + j : group[2 + s0 + j];
-      xs[j] =
-          x +
-          std::size_t{static_cast<std::uint32_t>(max(slot[j], 0)) / x_div} * k;
+      x_off[j] =
+          (static_cast<std::uint32_t>(max(slot[j], 0)) / x_div) * k;
     }
     if (row < m) {
       for (std::uint32_t unit = slice; unit < units; unit += kSplit) {
@@ -583,7 +582,7 @@ __global__ void __launch_bounds__(kThreads)
 #pragma unroll
         for (int j = 0; j < kSlots; ++j) {
           if (slot[j] >= 0) {
-            acc[j] = Contract<F>(acc[j], wv, xs[j] + offset);
+            acc[j] = Contract<F>(acc[j], wv, x + x_off[j] + offset);
           }
         }
       }
@@ -657,7 +656,7 @@ template<ExpertFormat F, bool kGeGlu>
 void LaunchRouted(const void* w, const std::int32_t* groups,
                   std::uint32_t max_groups, const float* x, std::uint32_t x_div,
                   float* y, std::uint32_t m, std::uint32_t k,
-                  hipStream_t stream, bool single) {
+                  hipStream_t stream, bool single, bool wide) {
   constexpr int kRowsPerWave = kWave / Traits<F>::kTasks;
   const auto* weights = static_cast<const std::uint8_t*>(w);
   // A GeGLU launch covers m / 2 gate rows and their up rows.
@@ -668,6 +667,9 @@ void LaunchRouted(const void* w, const std::int32_t* groups,
     const dim3 grid((rows + kRows - 1) / kRows, max_groups);
     if (single) {
       RoutedGemvKernel<F, kSplit, kGeGlu, 1>
+          <<<grid, kThreads, 0, stream>>>(weights, groups, x, x_div, y, m, k);
+    } else if (wide) {
+      RoutedGemvKernel<F, kSplit, kGeGlu, 8>
           <<<grid, kThreads, 0, stream>>>(weights, groups, x, x_div, y, m, k);
     } else {
       RoutedGemvKernel<F, kSplit, kGeGlu>
@@ -688,13 +690,13 @@ template<ExpertFormat F>
 void LaunchRouted(const void* w, const std::int32_t* groups,
                   std::uint32_t max_groups, const float* x, std::uint32_t x_div,
                   float* y, std::uint32_t m, std::uint32_t k,
-                  hipStream_t stream, bool geglu, bool single) {
+                  hipStream_t stream, bool geglu, bool single, bool wide) {
   if (geglu) {
     LaunchRouted<F, true>(w, groups, max_groups, x, x_div, y, m, k, stream,
-                          single);
+                          single, wide);
   } else {
     LaunchRouted<F, false>(w, groups, max_groups, x, x_div, y, m, k, stream,
-                           single);
+                           single, wide);
   }
 }
 
@@ -941,7 +943,7 @@ bool LaunchRoutedGemv(ExpertFormat format, const void* w,
                       const std::int32_t* groups, std::uint32_t max_groups,
                       const float* x, std::uint32_t x_div, float* y,
                       std::uint32_t m, std::uint32_t k, hipStream_t stream,
-                      bool geglu, bool single) {
+                      bool geglu, bool single, bool wide) {
   if (max_groups == 0 || x_div == 0 || (geglu && m % 2 != 0)) {
     return false;
   }
@@ -951,21 +953,21 @@ bool LaunchRoutedGemv(ExpertFormat format, const void* w,
         return false;
       }
       LaunchRouted<ExpertFormat::kQ4_K>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ5_K:
       if (k % 256 != 0) {
         return false;
       }
       LaunchRouted<ExpertFormat::kQ5_K>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ6_K:
       if (k % 256 != 0) {
         return false;
       }
       LaunchRouted<ExpertFormat::kQ6_K>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ8_0:
       // Word-aligned rows: an even number of 34-byte blocks.
@@ -973,35 +975,35 @@ bool LaunchRoutedGemv(ExpertFormat format, const void* w,
         return false;
       }
       LaunchRouted<ExpertFormat::kQ8_0>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ5_1:
       if (k % 32 != 0) {
         return false;
       }
       LaunchRouted<ExpertFormat::kQ5_1>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kF16:
       if (k % 32 != 0) {
         return false;
       }
       LaunchRouted<ExpertFormat::kF16>(w, groups, max_groups, x, x_div, y, m, k,
-                                       stream, geglu, single);
+                                       stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ4_0:
       if (!BlockwiseWidth<ExpertFormat::kQ4_0>(k)) {
         return false;
       }
       LaunchRouted<ExpertFormat::kQ4_0>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
     case ExpertFormat::kQ5_0:
       if (!BlockwiseWidth<ExpertFormat::kQ5_0>(k)) {
         return false;
       }
       LaunchRouted<ExpertFormat::kQ5_0>(w, groups, max_groups, x, x_div, y, m,
-                                        k, stream, geglu, single);
+                                        k, stream, geglu, single, wide);
       return true;
   }
   return false;

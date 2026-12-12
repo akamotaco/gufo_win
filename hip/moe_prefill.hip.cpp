@@ -84,6 +84,29 @@ __device__ __forceinline__ void CodesToHalvesAffine(std::uint32_t codes,
       __hfma2(__hadd2(__builtin_bit_cast(__half2, p1), magic), scale, bias);
 }
 
+/// Exchanges 8 packed half2 words between the two half-waves (lanes 0..15 hold
+/// `lo`, lanes 16..31 hold `hi`) via permlanex16 so each half-wave decodes
+/// only 16 of the 32 weights per K-block.
+__device__ __forceinline__ void ExchangeHalfWave(const __half2 (&mine)[8],
+                                                 int half, v16h* lo,
+                                                 v16h* hi) {
+  std::uint32_t m[8];
+  __builtin_memcpy(m, mine, 32);
+  std::uint32_t lo_w[8];
+  std::uint32_t hi_w[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint32_t other = static_cast<std::uint32_t>(
+        __builtin_amdgcn_permlanex16(static_cast<int>(m[i]),
+                                     static_cast<int>(m[i]), 0x76543210,
+                                     0xfedcba98, false, false));
+    lo_w[i] = half == 0 ? m[i] : other;
+    hi_w[i] = half == 0 ? other : m[i];
+  }
+  __builtin_memcpy(lo, lo_w, 32);
+  __builtin_memcpy(hi, hi_w, 32);
+}
+
 /// Q4_K / Q5_K K block s (< 4) of a staged half super-block n as two
 /// fragments: low (s even) or high nibbles of qs[32 (s / 2) + l], plus bit
 /// 4 n + s of qh[l] as 16 (Q5_K), under sub-block s's (scale, bias).
@@ -117,6 +140,34 @@ __device__ __forceinline__ void DecodeQ45K(const uint4 (&qs)[4],
       __builtin_memcpy(hi, h, 32);
     }
   }
+}
+
+/// Wave-cooperative half-wave variant of DecodeQ45K: each half-wave decodes
+/// its own 16 values (`half == 0` -> lo, `half == 1` -> hi) from its own half
+/// of the staged row, then exchanges via permlanex16.
+template<ExpertFormat F>
+__device__ __forceinline__ void DecodeQ45KHalfWave(const uint4 (&qs)[2],
+                                                   const uint4& qh,
+                                                   const __half2 (&scale)[4],
+                                                   int n, int s, int half,
+                                                   v16h* lo, v16h* hi) {
+  const int shift = 4 * (s & 1);
+  const int bit = 4 * n + s;
+  const __half2 sc = __low2half2(scale[s]);
+  const __half2 bias = __high2half2(scale[s]);
+  const uint4 q4 = qs[s >> 1];
+  const std::uint32_t qw[4] = {q4.x, q4.y, q4.z, q4.w};
+  const std::uint32_t hw[4] = {qh.x, qh.y, qh.z, qh.w};
+  __half2 h[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    std::uint32_t codes = (qw[i] >> shift) & 0x0F0F0F0FU;
+    if constexpr (F == ExpertFormat::kQ5_K) {
+      codes |= ((hw[i] >> bit) & 0x01010101U) << 4U;
+    }
+    CodesToHalvesAffine(codes, sc, bias, &h[2 * i]);
+  }
+  ExchangeHalfWave(h, half, lo, hi);
 }
 
 /// Q4_K / Q5_K scale and min of sub-block sb (< 8) from the 12 packed
@@ -169,6 +220,30 @@ __device__ __forceinline__ void DecodeQ6K(const uint4 (&ql)[4],
       __builtin_memcpy(hi, h, 32);
     }
   }
+}
+
+/// Wave-cooperative half-wave variant of DecodeQ6K.
+__device__ __forceinline__ void DecodeQ6KHalfWave(const uint4 (&ql)[2],
+                                                  const uint4& qh,
+                                                  const __half2 (&scale)[4],
+                                                  int s, int half, v16h* lo,
+                                                  v16h* hi) {
+  const int nibble = (s >> 1) * 4;
+  const int high = 2 * s;
+  const __half2 offset = __float2half2_rn(1056.0F);
+  const uint4 l4 = ql[s & 1];
+  const std::uint32_t lw[4] = {l4.x, l4.y, l4.z, l4.w};
+  const std::uint32_t hw[4] = {qh.x, qh.y, qh.z, qh.w};
+  const __half2 sc =
+      half == 0 ? __low2half2(scale[s]) : __high2half2(scale[s]);
+  __half2 h[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t codes = ((lw[i] >> nibble) & 0x0F0F0F0FU) |
+                                (((hw[i] >> high) & 0x03030303U) << 4U);
+    CodesToHalves(codes, offset, sc, &h[2 * i]);
+  }
+  ExchangeHalfWave(h, half, lo, hi);
 }
 
 /// gelu_tanh(x) * u, the expression (and fast-math build) of the Gemma
@@ -457,17 +532,14 @@ __global__ void __launch_bounds__(kThreads)
   fetch_weights(0);
   fetch_act(0);
   for (int stage = 0; stage < stages; ++stage) {
-    uint4 q[4];
-    uint4 qh[2] = {};
+    uint4 q[2];
+    uint4 qh{};
     uint4 sc4;
     if constexpr (kPacked == 1) {
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        q[i] = f_packed[i];
-      }
+      q[0] = f_packed[half];
+      q[1] = f_packed[2 + half];
       if constexpr (!kQ4) {
-        qh[0] = f_packed[4];
-        qh[1] = f_packed[5];
+        qh = f_packed[4 + half];
       }
       sc4 = f_packed[kScaleChunk];
     } else if constexpr (kPacked == 0) {
@@ -475,13 +547,10 @@ __global__ void __launch_bounds__(kThreads)
       __builtin_amdgcn_s_waitcnt(0x007f);
       const auto* row =
           reinterpret_cast<const uint4*>(s_rows + (wave * 16 + sub) * kStride);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        q[i] = row[i];
-      }
+      q[0] = row[half];
+      q[1] = row[2 + half];
       if constexpr (!kQ4) {
-        qh[0] = row[4];
-        qh[1] = row[5];
+        qh = row[4 + half];
       }
       sc4 = row[kScaleChunk];
       __syncthreads();
@@ -509,9 +578,9 @@ __global__ void __launch_bounds__(kThreads)
         __builtin_memcpy(&a_lo, src, 32);
         __builtin_memcpy(&a_hi, src + 32, 32);
       } else if constexpr (kQ6) {
-        DecodeQ6K(q, qh, scale, s, &a_lo, &a_hi);
+        DecodeQ6KHalfWave(q, qh, scale, s, half, &a_lo, &a_hi);
       } else {
-        DecodeQ45K<F>(q, qh, scale, n, s, &a_lo, &a_hi);
+        DecodeQ45KHalfWave<F>(q, qh, scale, n, s, half, &a_lo, &a_hi);
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {

@@ -58,6 +58,17 @@ template<>
 struct FormatTraits<GemvFormat::kQ8_0> {
   static constexpr int kBlockBytes = 272;
   static constexpr int kTasks = 8;
+  static constexpr int kAhead = 4;
+  using Raw = RawQ8_0;
+  static __device__ __forceinline__ Raw Load(const std::uint8_t* group, int t) {
+    return LoadQ8_0(group + 34 * t, (t & 1) != 0);
+  }
+  static __device__ __forceinline__ float Consume(const Raw& raw, int t,
+                                                  const float* x, float acc) {
+    float w[32];
+    DecodeQ8_0Raw(raw, (t & 1) != 0, w);
+    return Accumulate<32>(acc, w, x + 32 * t);
+  }
 };
 
 template<GemvFormat F>
@@ -98,7 +109,46 @@ __global__ void __launch_bounds__(kWave* kWavesPerBlock)
   if (row < m) {
     const std::uint8_t* base =
         w + static_cast<std::size_t>(row) * blocks_per_row * T::kBlockBytes;
-    if constexpr (kInterleave) {
+    if constexpr (F == GemvFormat::kQ8_0) {
+      // Single-row Q8_0: keep U blocks of weight loads in flight per lane
+      // before decoding and accumulating in exact block order.
+      constexpr int U = T::kAhead;
+      if constexpr (kInterleave) {
+        std::uint32_t blk = slice;
+        for (; blk + (U - 1) * kSlices < blocks_per_row; blk += U * kSlices) {
+          typename T::Raw raw[U];
+#pragma unroll
+          for (int u = 0; u < U; ++u) {
+            raw[u] = T::Load(base + (blk + u * kSlices) * T::kBlockBytes, t);
+          }
+#pragma unroll
+          for (int u = 0; u < U; ++u) {
+            acc = T::Consume(raw[u], t, x + (blk + u * kSlices) * 256, acc);
+          }
+        }
+        for (; blk < blocks_per_row; blk += kSlices) {
+          acc = Task<F>(base + blk * T::kBlockBytes, t, x + blk * 256, acc);
+        }
+      } else {
+        const std::uint32_t per = (blocks_per_row + kSlices - 1) / kSlices;
+        const std::uint32_t end = min(blocks_per_row, (slice + 1) * per);
+        std::uint32_t blk = slice * per;
+        for (; blk + U <= end; blk += U) {
+          typename T::Raw raw[U];
+#pragma unroll
+          for (int u = 0; u < U; ++u) {
+            raw[u] = T::Load(base + (blk + u) * T::kBlockBytes, t);
+          }
+#pragma unroll
+          for (int u = 0; u < U; ++u) {
+            acc = T::Consume(raw[u], t, x + (blk + u) * 256, acc);
+          }
+        }
+        for (; blk < end; ++blk) {
+          acc = Task<F>(base + blk * T::kBlockBytes, t, x + blk * 256, acc);
+        }
+      }
+    } else if constexpr (kInterleave) {
 #pragma unroll 2
       for (std::uint32_t blk = slice; blk < blocks_per_row; blk += kSlices) {
         acc = Task<F>(base + blk * T::kBlockBytes, t, x + blk * 256, acc);

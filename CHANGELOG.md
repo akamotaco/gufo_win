@@ -5,6 +5,32 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+## 0.3.0 (2026-12-10)
+
+Built on Gufo v0.41.0 (`06aea4c2`); needs extension API 0.3.68 or later.
+
+### Dependencies
+
+* **Gufo:** pinned to v0.41.0. The extension now needs extension API 0.3.68
+  or later: quantized row sizes come from `gufo::core`, and the vision cache
+  hashes with `gufo::crypto::Sha256Hasher`, so the extension no longer links
+  OpenSSL.
+
+### Performance
+
+* **mtp:** Q8_0 projections with 2,048 or more inputs use the WMMA GEMV and
+  the grouped layout, so the 26B-A4B projections (2,816 inputs) verify drafts
+  with it; the routed GEMV uses 32-bit activation offsets and picks 1, 4 or 8
+  slots per pass. 26B-A4B tg128 at depth 8,192 is about 9% faster.
+* **decode:** single-row Q8_0 GEMV loads four blocks ahead (+0.3% tg128).
+* **prefill:** attention schedules the longest query blocks first (+0.6%
+  pp2048), and the K-quant GEMM decodes each K-block with half-waves that
+  exchange through `permlanex16`, with identical results. 31B pp2048 574.8 →
+  580.3 tok/s, and 510.5 → 515.3 tok/s at depth 8,192.
+* **memory:** mapped GGUF pages are released after the model, draft and
+  vision weights are uploaded to the GPU
+  ([gufo-org/gufo#1657](https://github.com/gufo-org/gufo/pull/1657)).
+
 ## 0.2.2 (2026-11-23)
 
 Built on Gufo v0.35.0 (`0260e116`); needs extension API 0.3.20 or later.

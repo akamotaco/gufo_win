@@ -126,10 +126,9 @@ cache and metrics suites pass at a 65,536 context, apart from
 
 ## Build with Gufo
 
-The extension needs extension API 0.3.20 or later (Gufo v0.35.0, which
-requires every text runner to declare a scheduling profile,
-[#1175](https://github.com/gufo-org/gufo/pull/1175)); `flake.lock` pins the
-Gufo revision it was last built and tested with.
+The extension needs extension API 0.3.68 or later (Gufo v0.41.0 provides
+0.3.76); `flake.lock` pins the Gufo revision it was last built and tested
+with.
 
 ```sh
 git clone https://github.com/gufo-org/gufo

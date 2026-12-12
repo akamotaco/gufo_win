@@ -143,7 +143,7 @@ private:
   // pooled stream can share a hardware queue with the model's stream, and
   // its completion then waited behind another session's prefill chunk.
   [[nodiscard]] cache::Completion Transfer(
-      State&, bool load,
+      State&, bool load, cache::Stream*,
       const std::function<void(std::vector<rocm::CopyRun>&)>& plan);
   std::shared_ptr<Model> model_;
   std::uint32_t context_;
