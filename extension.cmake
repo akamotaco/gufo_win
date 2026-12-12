@@ -17,9 +17,20 @@ gufo_extension_target(
     Threads::Threads
 )
 
+if(NOT DEFINED GUFO_FITQ_COMMON_DIR)
+  get_filename_component(_fitq_common_default
+    "${GUFO_EXTENSION_BUILD_ROOT}/../fitq-common" ABSOLUTE)
+  set(GUFO_FITQ_COMMON_DIR "${_fitq_common_default}")
+endif()
+if(NOT EXISTS "${GUFO_FITQ_COMMON_DIR}/include/fitq_common/format.hpp")
+  message(FATAL_ERROR
+    "fitq-common not found at ${GUFO_FITQ_COMMON_DIR}; set -DGUFO_FITQ_COMMON_DIR=<path>")
+endif()
+
 if(TARGET gufo_gemma4_fitq)
   target_include_directories(gufo_gemma4_fitq PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>"
+    "$<BUILD_INTERFACE:${GUFO_FITQ_COMMON_DIR}/include>"
   )
   target_compile_options(gufo_gemma4_fitq PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3>

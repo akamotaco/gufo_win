@@ -67,7 +67,7 @@ Platform: **AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 96 GiB VRAM carve-o
 
 ## Build & Usage
 
-Requires [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) (with the `ExternalDense` hook) passed alongside `gemma4-fitq-ext` via `-DGUFO_EXTENSION_DIRS`:
+Requires [`fitq-common`](https://github.com/akamotaco/gufo_win/tree/fitq-common) checked out as a sibling directory `../fitq-common` (or passed via `-DGUFO_FITQ_COMMON_DIR=<path>`) and [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) (with the `ExternalDense` hook) passed alongside `gemma4-fitq-ext` via `-DGUFO_EXTENSION_DIRS`:
 
 ```powershell
 # Configure & build Gufo with Gemma 4 + Gemma 4 FITQ extensions (Windows example)
