@@ -1,52 +1,14 @@
 #pragma once
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-
-#include <cstddef>
-#include <cstdint>
+#include <fitq_common/rocm/types.hpp>
 
 namespace gufo::ext::qwen38_flash_next_fitq::rocm {
 
-/// Per-expert device metadata for mixed-width FITQ routed expert stacks.
-struct FitqExpertDesc {
-  std::uint64_t stream_word_offset{0};  // u32 word offset into stack.streams
-  float unit{0.0F};
-  float c_shift{0.0F};  // c256_s8 / 256.0f
-  std::uint8_t code{0};   // FitqCode (0..6: t2..t6)
-  std::uint8_t xor80{0};  // 1 if q ^ 0x80808080 needed for signed sdot4
-  std::uint16_t W{0};     // u32 words per 16x16 tile (16..48)
-  std::uint32_t pad{0};
-};
-
-/// Resident device view of one FITQ routed expert stack (`gate_up` or `down`).
-struct FitqExpertStack {
-  const std::uint32_t* streams{nullptr};
-  const __half* s_row{nullptr};            // [E][N]
-  const std::uint32_t* out_signs{nullptr}; // [E][N/32] (null if rot_out == 1)
-  const std::uint32_t* sign_in{nullptr};   // [1][K/32] if shared_sign_in, else [E][K/32]
-  const FitqExpertDesc* descs{nullptr};    // [E]
-  std::uint32_t N{0};                      // rows per expert (1280 for fused gate_up, 2560 for down)
-  std::uint32_t K{0};                      // cols per expert (2560 for gate_up, 640 for down)
-  std::uint32_t experts{0};
-  std::uint32_t rot_in{1};
-  std::uint32_t rot_out{1};
-  bool shared_sign_in{false};
-  bool fused_gate_up{false};
-};
-
-/// Reusable device scratch for A8 rotated activations and decode expert groups.
-struct FitqScratch {
-  std::int8_t* act_i8{nullptr};     // [max_act_rows][max_K]
-  float* act_scale{nullptr};        // [max_act_rows]
-  std::int32_t* act_sum{nullptr};   // [max_act_rows]
-  std::uint64_t* decode_groups{nullptr};  // [max_act_rows] packed {e | (m<<16), start}
-  std::uint32_t* decode_num_groups{nullptr};  // [1] active group count
-  std::size_t act_i8_bytes{0};
-  std::uint32_t max_act_rows{0};
-};
-
-inline constexpr std::uint32_t kFitqPrefillTileRows = 64U;
+using ::gufo::fitq_rocm::FitqCodeBuckets;
+using ::gufo::fitq_rocm::FitqExpertDesc;
+using ::gufo::fitq_rocm::FitqExpertStack;
+using ::gufo::fitq_rocm::FitqScratch;
+using ::gufo::fitq_rocm::kFitqPrefillTileRows;
 
 /// Applies R_in(x) = had_{rot_in}(sign_in * x) and dynamic per-row int8
 /// quantization (§9.2). When `ids != nullptr`, row `r` uses sign vector
@@ -59,9 +21,7 @@ bool FitqRotateQuantizeA8(const float* x, const std::uint32_t* sign_in,
 
 /// Decode/verify `gate_up` + R_out^-1 (+ optional fused SwiGLU) for routed FITQ
 /// experts. When `out_up == nullptr`, writes `silu(gate) * up` into `out`;
-/// otherwise writes `gate` into `out` and `up` into `out_up` (for unfused
-/// `LinearGroup` callers such as `MoeBatch`).
-/// `x`: [n_tokens, K] F32; `ids`: [n_tokens * used]; `out`: [n_tokens * used, N/2] F32.
+/// otherwise writes `gate` into `out` and `up` into `out_up`.
 bool FitqMoeGateUpSwiGluDecode(const FitqExpertStack& gate_up, const float* x,
                                const std::int32_t* ids, float* out,
                                std::uint32_t n_tokens, std::uint32_t used,
@@ -70,16 +30,13 @@ bool FitqMoeGateUpSwiGluDecode(const FitqExpertStack& gate_up, const float* x,
                                hipEvent_t ev_after_rot = nullptr);
 
 /// Decode/verify `down` + R_out^-1 for routed FITQ experts.
-/// `x`: [n_tokens * used, K] F32; `ids`: [n_tokens * used]; `out`: [n_tokens * used, N] F32.
 bool FitqMoeDownDecode(const FitqExpertStack& down, const float* x,
                        const std::int32_t* ids, float* out,
                        std::uint32_t n_tokens, std::uint32_t used,
                        const FitqScratch& scratch, hipStream_t stream,
                        hipEvent_t ev_after_rot = nullptr);
 
-/// Builds device-side grouped decode worklist directly from `ids[0..slots-1]`
-/// (groups of <= `max_group` slots sharing the same expert) without calling
-/// `CompactRoutes`. Single 1-block launch, zero host sync (HIP graph safe).
+/// Builds device-side grouped decode worklist directly from `ids[0..slots-1]`.
 bool FitqBuildDecodeGroupsDirect(const std::int32_t* ids, std::uint32_t slots,
                                  std::uint32_t used, std::uint32_t num_experts,
                                  std::uint32_t max_group,
@@ -95,8 +52,6 @@ bool FitqBuildDecodeGroups(const std::int32_t* bounds,
                            const FitqScratch& scratch, hipStream_t stream);
 
 /// Grouped multi-token decode/verify `gate_up` + R_out^-1 + SwiGLU.
-/// Shares loaded/decoded FITQ weight tiles across up to 8 tokens (K <= 2560)
-/// or 4 tokens (K <= 4096) per expert.
 bool FitqMoeGateUpSwiGluDecodeGrouped(
     const FitqExpertStack& gate_up, const float* x,
     const std::int32_t* rows_token, const std::int32_t* rows_slot, float* out,
@@ -105,8 +60,6 @@ bool FitqMoeGateUpSwiGluDecodeGrouped(
     std::uint32_t max_group = 4U);
 
 /// Grouped multi-token decode/verify `down` + R_out^-1.
-/// Shares loaded/decoded FITQ weight tiles across up to 8 slots (K <= 2560)
-/// or 4 slots (K <= 4096) per expert.
 bool FitqMoeDownDecodeGrouped(const FitqExpertStack& down, const float* x,
                               const std::int32_t* ids,
                               const std::int32_t* rows_slot, float* out,
@@ -115,15 +68,7 @@ bool FitqMoeDownDecodeGrouped(const FitqExpertStack& down, const float* x,
                               hipEvent_t ev_after_rot = nullptr,
                               std::uint32_t max_group = 4U);
 
-/// Per-code tile ranges for bucketed `<Code, W>` specialized prefill launches.
-struct FitqCodeBuckets {
-  std::uint32_t offset[7]{};
-  std::uint32_t count[7]{};
-};
-
 /// Prefill compacted `gate_up` + R_out^-1 + SwiGLU (`tile_rows = 64`).
-/// When `buckets != nullptr`, launches `<Code, W>` specialized kernels per
-/// non-empty FITQ code bucket (zero inner-loop switch, lower VGPR pressure).
 bool FitqMoeGateUpSwiGluPrefill(const FitqExpertStack& gate_up,
                                 const __half* x_half,
                                 const std::int32_t* tiles,
@@ -138,7 +83,6 @@ bool FitqMoeGateUpSwiGluPrefill(const FitqExpertStack& gate_up,
                                 const FitqCodeBuckets* buckets = nullptr);
 
 /// Prefill compacted `down` + R_out^-1 (`tile_rows = 64`).
-/// When `buckets != nullptr`, launches `<Code, W>` specialized 256-row kernels.
 bool FitqMoeDownPrefill(const FitqExpertStack& down, const float* x,
                         const std::int32_t* ids, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* bounds,
@@ -148,8 +92,7 @@ bool FitqMoeDownPrefill(const FitqExpertStack& down, const float* x,
                         hipEvent_t ev_after_rot = nullptr,
                         const FitqCodeBuckets* buckets = nullptr);
 
-/// Same as `FitqMoeDownPrefill`, taking F16 intermediate activations `x_half`
-/// directly from `FitqMoeGateUpSwiGluPrefill(..., out_f16)` to halve DRAM traffic.
+/// Prefill compacted `down` + R_out^-1 (`tile_rows = 64`) taking F16 inputs.
 bool FitqMoeDownPrefillHalf(const FitqExpertStack& down, const __half* x_half,
                             const std::int32_t* ids, const std::int32_t* tiles,
                             std::uint32_t n_tiles, const std::int32_t* bounds,

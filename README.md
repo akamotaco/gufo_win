@@ -58,7 +58,7 @@ Prefill breakdown (`GUFO_FITQ_PROFILE=1`, `pp2048`, 48 layers): non-MoE `709.2 m
 
 ## Build & Usage
 
-Pass this directory via `-DGUFO_EXTENSION_DIRS` when configuring Gufo:
+Requires [`fitq-common`](https://github.com/akamotaco/gufo_win/tree/fitq-common) checked out as a sibling directory `../fitq-common` (or passed via `-DGUFO_FITQ_COMMON_DIR=<path>`). Pass this directory via `-DGUFO_EXTENSION_DIRS` when configuring Gufo:
 
 ```powershell
 # Configure & build Gufo with this extension (Windows example)
