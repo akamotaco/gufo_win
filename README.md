@@ -14,8 +14,10 @@ so `main` here is an upstream release plus what upstream does not carry:
 
 | Layer | Source | What it brings |
 | --- | --- | --- |
-| Engine and Windows build | [gufo-org/gufo](https://github.com/gufo-org/gufo) `main` (v0.37.0 + 5, November 26, 2026) | Gufo itself, the `windows-release` preset and its Windows platform code; since #1046/#1047 also every hook the Gemma 4 extension needs |
-| Gemma 4 engine | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) 0.2.2, which includes this fork's Windows fixes since #9: branch [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) of this repository (upstream plus a README), built with `-DGUFO_EXTENSION_DIRS` | Gemma 4 26B-A4B / 31B with MTP, vision and tool calls |
+| Engine and Windows build | [gufo-org/gufo](https://github.com/gufo-org/gufo) `main` (v0.41.0+, incl. `#1802` `OpenEncoded` row reader) | Gufo itself, the `windows-release` preset and its Windows platform code; optional `GUFO_API_KEYS` HTTP auth |
+| Gemma 4 engine | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) 0.2.2 + `ExternalDense` hook: branch [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Gemma 4 26B-A4B / 31B with MTP, vision, tool calls, and native GPU FITQ dense hook |
+| Gemma 4 FITQ engine | Standalone extension: branch [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext) of this repository, built alongside `gemma4-ext` | Native GPU **FITQ** support for Gemma 4 26B-A4B (MoE) and 31B / MeroMero-v2-31B (Dense) on `gfx1151` wave32, plus optional `G4AB`/`G4LR` abliteration |
+| Qwen3.8-Flash-Next FITQ engine | Standalone extension: branch [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Native GPU **FITQ** support for Qwen3.8-Flash-Next (routed MoE `v_wmma`/`v_dot4`, 128-shard streamed PLE n-gram table, DFlash2 drafting, optional `QFNV`/`QFNL` load-time baking) |
 | DeepSeek V4.1 Flash engine | [franzmoca/ds41-gufo-extension](https://github.com/franzmoca/ds41-gufo-extension) 0.5.1 with a Windows port: branch [`ds41-ext`](https://github.com/akamotaco/gufo_win/tree/ds41-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | DeepSeek V4.1 Flash 1017 with DSpark drafting, vision and tool calls; routed experts streamed from the SSD (see [DeepSeek V4.1 Flash on Windows](#deepseek-v41-flash-on-windows)) |
 | Fork-only fixes | this repository | See below |
 
@@ -291,6 +293,45 @@ through the same `ImageReadBudget`:
 - Decode with MTP varies with the draft acceptance (48–70% here).
 - Flash-Next MTP uses Unsloth's `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`; Gufo
   rejects the `shared-Q4_K_M` drafter and the F16 vision projector (use `mmproj-BF16.gguf`).
+
+### FITQ Benchmarks on Windows (AMD Strix Halo / `gfx1151`)
+
+Measured December 2026 on the same machine (**Windows 11, AMD Ryzen AI Max+ 395 / `gfx1151`, 96 GiB VRAM carve-out, TheRock ROCm `10.1.0`**) with the standalone [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) and [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext) extensions.
+
+#### Qwen3.8-Flash-Next FITQ 3.90 bpw (`qwen38-fitq-ext`)
+
+Checkpoint: [`Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake) (`52.8 GiB` native FITQ `t3`–`t6` routed experts on GPU + `48.3 GiB` 128-shard `int8row` PLE n-gram table streamed from SSD) with converted `DFlash2-Q4_K_M` drafter (`334.9 MiB`) and BF16 vision projector.
+
+| Metric | AR | AR + DFlash2 (`Q4_K_M`) |
+| --- | ---: | ---: |
+| Model cold load time | `37.4 s` | `37.9 s` |
+| Dedicated VRAM (weights only / 262K ctx + DFlash2 + vision) | `60.6 GiB` | **`74.6 GiB`** |
+| `pp512` (`gufo bench -r 3`) | **`1,366.9 tok/s`** | `1,349.8 tok/s` |
+| `pp2048` (`gufo bench -r 3`) | **`1,752.8 tok/s`** | `1,749.0 tok/s` |
+| `pp4096` (`gufo bench -r 3`) | **`1,803.6 tok/s`** | `1,794.3 tok/s` |
+| `tg128` / `tg256` (`gufo bench -r 3`) | `30.6 tok/s` | **`156.0 tok/s`** |
+| Real-world 75-case HTTP decode (`gufo eval --greedy`, 228,671 tokens) | — | **`75.45 tok/s`** (`71.1%` acc, `4.27` tok/round) |
+| Official `gufo eval --greedy` (75 Antirez DS4 cases, `--think off`, `-c 32768`) | — | **`58 / 75` (`77.3%`)** (AIME2025 `19/25`, GPQA `18/25`, SuperGPQA `21/25`) |
+
+- Supports zero-runtime-overhead load-time `QFNV` Householder abliteration (`GUFO_FITQ_ABLITERATE`) and `QFNL` `lm_head` low-rank HanziFix (`GUFO_FITQ_LM_HEAD_LORA`). Full kernel details in [`qwen38-fitq-ext/README.md`](https://github.com/akamotaco/gufo_win/blob/qwen38-fitq-ext/README.md).
+
+#### Gemma 4 26B-A4B & 31B FITQ (`gemma4-fitq-ext`)
+
+Server benchmarks at **1 × 262,144 context**, BF16 vision projector, `cache-ram 2 GiB`, `temperature = 0`, optional Q8_0 MTP drafter:
+
+| Model / Configuration | Load | Dedicated VRAM (262K ctx) | Prefill (`2.5K` / `10.5K`) | Decode (short / `2.5K` / `10.5K`) |
+| --- | ---: | ---: | ---: | ---: |
+| [`Gemma 4 26B-A4B FITQ 4.0 bpw`](https://huggingface.co/akamotaco/gemma-4-26B-A4B-it-FITQ-4.0bpw) (AR) | `10.9 s` | **`23.53 GiB`** | **`3,239`** / `3,113 tok/s` | `46.1` / `44.5` / `43.7 tok/s` |
+| [`Gemma 4 26B-A4B FITQ 4.0 bpw`](https://huggingface.co/akamotaco/gemma-4-26B-A4B-it-FITQ-4.0bpw) (+ MTP) | `11.2 s` | **`24.01 GiB`** | `3,148` / `3,072 tok/s` | **`111.0`** / **`86.1`** / **`76.4 tok/s`** (`55–68%` acc) |
+| [`Gemma 4 26B-A4B FITQ 5.0 bpw`](https://huggingface.co/akamotaco/gemma-4-26B-A4B-it-FITQ-5.0bpw) (AR) | `12.3 s` | **`26.20 GiB`** | `3,159` / `3,071 tok/s` | `45.2` / `43.3` / `42.4 tok/s` |
+| [`Gemma 4 26B-A4B FITQ 5.0 bpw`](https://huggingface.co/akamotaco/gemma-4-26B-A4B-it-FITQ-5.0bpw) (+ MTP) | `10.8 s` | **`26.68 GiB`** | `3,145` / `3,041 tok/s` | **`98.8`** / **`86.2`** / **`78.1 tok/s`** (`55–67%` acc) |
+| [`Gemma 4 31B-it FITQ 5.0 bpw`](https://huggingface.co/akamotaco/gemma-4-31B-it-FITQ-5.0bpw) (AR) | `10.1 s` | **`39.48 GiB`** | `434` / `449 tok/s` | `9.24` / `8.88` / `8.70 tok/s` |
+| [`Gemma 4 31B-it FITQ 5.0 bpw`](https://huggingface.co/akamotaco/gemma-4-31B-it-FITQ-5.0bpw) (+ MTP) | `10.7 s` | **`40.18 GiB`** | `458` / `444 tok/s` | **`26.70`** / **`27.75`** / **`30.18 tok/s`** (`46.6%` acc) |
+| [`Gemma 4 31B-it FITQ 5.0 bpw`](https://huggingface.co/akamotaco/gemma-4-31B-it-FITQ-5.0bpw) (+ G4LR + MTP) | `10.7 s` | **`40.13 GiB`** | `453` / `440 tok/s` | `25.61` / `24.74` / `25.60 tok/s` (`41.0%` acc) |
+| [`G4-MeroMero-v2-31B FITQ 5.0 bpw`](https://huggingface.co/akamotaco/G4-MeroMero-v2-31B-FITQ-5.0bpw) (AR) | `10.7 s` | **`39.48 GiB`** | **`463`** / **`456 tok/s`** | `9.39` / `9.04` / `8.81 tok/s` |
+| [`G4-MeroMero-v2-31B FITQ 5.0 bpw`](https://huggingface.co/akamotaco/G4-MeroMero-v2-31B-FITQ-5.0bpw) (+ MTP) | `11.3 s` | **`40.10 GiB`** | `450` / `448 tok/s` | **`30.22`** / **`24.15`** / **`25.09 tok/s`** (`42.1%` acc) |
+
+- 31B Dense native GPU kernels reach **200–233 GB/s** cold-cache DRAM bandwidth on decode/verify (91% of Strix Halo's 256 GB/s LPDDR5X bus) and **34–39 TOPS** on two-pass INT8 WMMA prefill (`176–188 VGPRs`, `0 B` scratch spill, 8 waves/SIMD). Full details and `fitq eval` quality tables in [`gemma4-fitq-ext/README.md`](https://github.com/akamotaco/gufo_win/blob/gemma4-fitq-ext/README.md).
 
 ### Memory setup on a 128 GB machine
 
