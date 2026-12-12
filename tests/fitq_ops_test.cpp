@@ -146,6 +146,426 @@ double RmseRelErr(const std::vector<float>& a, const std::vector<float>& b) {
   return std::sqrt(se / std::max(1e-18, sr));
 }
 
+// ---- Dense 31B per-256-block FITQ reference & GPU verification ----
+
+void ReferenceDenseLinearBlock256(
+    bool is_plain8, const FitqCodeInfo* ci, const std::uint32_t* streams,
+    const std::uint8_t* plain8_u8, double unit, const std::uint16_t* s_row,
+    const std::uint32_t* sign_in, std::uint32_t rot_in,
+    const std::uint32_t* out_signs, std::uint32_t rot_out, std::uint32_t N,
+    std::uint32_t K, const float* x_in, float* y_out) {
+  std::vector<float> rx(K);
+  for (std::uint32_t c = 0; c < K; ++c) {
+    rx[c] = (rot_in > 1U && SignBit(sign_in, c)) ? -x_in[c] : x_in[c];
+  }
+  if (rot_in > 1U)
+    FwhtBlocks(rx.data(), K, rot_in);
+
+  const std::uint32_t n_blocks = K / 256U;
+  std::vector<std::int8_t> a_i8(K);
+  std::vector<float> a_sc(n_blocks);
+  std::vector<std::int32_t> a_sm(n_blocks);
+  for (std::uint32_t b = 0; b < n_blocks; ++b) {
+    float amax = 0.0F;
+    for (std::uint32_t j = 0; j < 256U; ++j)
+      amax = std::max(amax, std::fabs(rx[b * 256U + j]));
+    amax = std::max(amax, 1e-8F);
+    const float sc = amax / 127.0F;
+    const float inv_s = 127.0F / amax;
+    std::int32_t sm = 0;
+    for (std::uint32_t j = 0; j < 256U; ++j) {
+      int q = static_cast<int>(std::nearbyint(rx[b * 256U + j] * inv_s));
+      q = std::max(-127, std::min(127, q));
+      a_i8[b * 256U + j] = static_cast<std::int8_t>(q);
+      sm += q;
+    }
+    a_sc[b] = sc;
+    a_sm[b] = sm;
+  }
+
+  std::vector<float> w_rot(static_cast<std::size_t>(N) * K);
+  if (is_plain8) {
+    DecodePlain8Rotated(plain8_u8, s_row, N, K, w_rot.data());
+  } else {
+    DecodePackedRotated(*ci, streams, unit, s_row, N, K, w_rot.data());
+  }
+
+  for (std::uint32_t r = 0; r < N; ++r) {
+    double acc = 0.0;
+    for (std::uint32_t b = 0; b < n_blocks; ++b) {
+      double blk_dot = 0.0;
+      for (std::uint32_t j = 0; j < 256U; ++j) {
+        blk_dot += static_cast<double>(w_rot[static_cast<std::size_t>(r) * K +
+                                             b * 256U + j]) *
+                   static_cast<double>(a_i8[b * 256U + j]);
+      }
+      acc += blk_dot * static_cast<double>(a_sc[b]);
+    }
+    y_out[r] = static_cast<float>(acc);
+  }
+  if (rot_out > 1U) {
+    FwhtBlocks(y_out, N, rot_out);
+    for (std::uint32_t r = 0; r < N; ++r) {
+      if (SignBit(out_signs, r))
+        y_out[r] = -y_out[r];
+    }
+  }
+}
+
+int RunDenseFitqTests() {
+  std::uint32_t rng = 0x51A7BEEFU;
+  constexpr std::uint32_t kMaxRows = 140;
+  constexpr std::uint32_t kMaxK = 4096;
+  constexpr std::uint32_t kMaxRank = 16;
+  constexpr std::size_t kDecodePartFloats = 2U * 8U * 16U * 256U;
+
+  rocm::FitqDenseScratch sc{};
+  sc.max_rows = kMaxRows;
+  sc.max_K = kMaxK;
+  sc.max_rank = kMaxRank;
+  sc.decode_part_floats = kDecodePartFloats;
+  if (hipMalloc(&sc.act_i8, kMaxRows * kMaxK) != hipSuccess ||
+      hipMalloc(&sc.act_scale, kMaxRows * (kMaxK / 256U) * sizeof(float)) !=
+          hipSuccess ||
+      hipMalloc(&sc.act_sum,
+                kMaxRows * (kMaxK / 256U) * sizeof(std::int32_t)) !=
+          hipSuccess ||
+      hipMalloc(&sc.lr_tmp, kMaxRows * kMaxRank * sizeof(float)) != hipSuccess ||
+      hipMalloc(&sc.decode_part, kDecodePartFloats * sizeof(float)) !=
+          hipSuccess) {
+    std::fprintf(stderr, "FAIL dense scratch hipMalloc\n");
+    return 1;
+  }
+
+  // Test 1: All 7 packed codes + plain8 across rot_in=256 and rot_in=2048/4096,
+  // testing n=1, n=5 (<=8), n=13 (<=16), n=70 (prefill WmmaI8) and verifying
+  // bit-exact m=0 agreement across n=1, 5, 13 (MTP verify contract).
+  struct CaseSpec {
+    const char* name;
+    bool is_plain8;
+    int code;
+    std::uint32_t N;
+    std::uint32_t K;
+    std::uint32_t rot_in;
+    std::uint32_t rot_out;
+  };
+  const CaseSpec cases[] = {
+      {"t2_rot256", false, 0, 256, 1024, 256, 128},
+      {"t2p5_rot256", false, 1, 256, 1024, 256, 128},
+      {"t3_rot256", false, 2, 256, 1024, 256, 128},
+      {"t3p5_rot256", false, 3, 256, 1024, 256, 128},
+      {"t4_rot256", false, 4, 256, 1024, 256, 128},
+      {"t5_rot2048", false, 5, 256, 4096, 2048, 128},
+      {"t6_rot4096", false, 6, 256, 4096, 4096, 128},
+      {"plain8_rot256", true, 0, 256, 1024, 256, 128},
+      {"plain8_rot2048", true, 0, 256, 4096, 2048, 128},
+  };
+
+  for (const CaseSpec& cs : cases) {
+    const std::uint32_t N = cs.N;
+    const std::uint32_t K = cs.K;
+    std::vector<std::uint16_t> s_row(N);
+    for (std::uint32_t r = 0; r < N; ++r)
+      s_row[r] = FloatToHalf(0.02F + 0.08F * std::fabs(Uniform(rng, 1.0F)));
+    std::vector<std::uint32_t> sign_in(SignWords(K));
+    for (auto& w : sign_in)
+      w = RngNext(rng);
+    std::vector<std::uint32_t> out_signs(SignWords(N));
+    for (auto& w : out_signs)
+      w = RngNext(rng);
+
+    std::vector<std::uint32_t> streams;
+    std::vector<std::uint8_t> p8_u8;
+    std::vector<std::int8_t> p8_s8;
+    const FitqCodeInfo* ci = nullptr;
+    rocm::FitqDenseMatrix mat{};
+    mat.N = N;
+    mat.K = K;
+    mat.rot_in = cs.rot_in;
+    mat.rot_out = cs.rot_out;
+    mat.s_row = reinterpret_cast<const __half*>(DeviceUpload(s_row));
+    mat.sign_in = DeviceUpload(sign_in);
+    mat.out_signs = DeviceUpload(out_signs);
+    if (cs.is_plain8) {
+      mat.is_plain8 = 1U;
+      mat.unit = 1.0F;
+      mat.c_shift = 0.0F;
+      p8_u8.resize(static_cast<std::size_t>(N) * K);
+      p8_s8.resize(p8_u8.size());
+      for (std::size_t i = 0; i < p8_u8.size(); ++i) {
+        p8_u8[i] = static_cast<std::uint8_t>(RngNext(rng) & 0xFFU);
+        p8_s8[i] = static_cast<std::int8_t>(p8_u8[i] ^ 0x80U);
+      }
+      mat.plain8_s8 = DeviceUpload(p8_s8);
+    } else {
+      ci = CodeInfo(static_cast<FitqCode>(cs.code));
+      mat.is_plain8 = 0U;
+      mat.code = static_cast<std::uint8_t>(cs.code);
+      mat.W = static_cast<std::uint16_t>(ci->W);
+      mat.unit = 0.015F;
+      mat.c_shift = ci->CentreS8();
+      streams.resize(static_cast<std::size_t>(N / 16U) * (K / 16U) * ci->W);
+      for (auto& w : streams)
+        w = RngNext(rng);
+      mat.streams = DeviceUpload(streams);
+    }
+
+    std::vector<float> x(kMaxRows * K);
+    std::vector<__half> x_half(kMaxRows * K);
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      x[i] = Uniform(rng, 1.5F);
+      x_half[i] = __float2half(x[i]);
+    }
+    float* d_x = DeviceUpload(x);
+    __half* d_xh = DeviceUpload(x_half);
+    float* d_y = nullptr;
+    (void)hipMalloc(&d_y, kMaxRows * N * sizeof(float));
+
+    std::vector<float> y1(N);
+    for (const std::uint32_t n : {1U, 5U, 13U, 140U}) {
+      const bool use_half = (n == 140U);
+      if (!rocm::FitqDenseRotateQuantizeBlock256(
+              use_half ? nullptr : d_x, use_half ? d_xh : nullptr, use_half,
+              mat.sign_in, n, K, mat.rot_in, sc, nullptr) ||
+          !rocm::FitqDenseProject(mat, sc, n, d_y, nullptr) ||
+          hipDeviceSynchronize() != hipSuccess) {
+        std::fprintf(stderr, "FAIL dense launch %s n=%u\n", cs.name, n);
+        return 1;
+      }
+      std::vector<float> got(n * N);
+      (void)hipMemcpy(got.data(), d_y, got.size() * sizeof(float),
+                      hipMemcpyDeviceToHost);
+
+      if (n == 1U) {
+        y1 = got;
+      } else if (n <= 16U) {
+        for (std::uint32_t r = 0; r < N; ++r) {
+          if (got[r] != y1[r]) {
+            std::fprintf(stderr,
+                         "FAIL MTP bit-exact mismatch %s n=%u row=%u: %g vs %g\n",
+                         cs.name, n, r, got[r], y1[r]);
+            return 1;
+          }
+        }
+      }
+
+      // Check rows 0 and n-1 against CPU reference.
+      for (const std::uint32_t row : {0U, n - 1U}) {
+        std::vector<float> x_ref(K);
+        for (std::uint32_t c = 0; c < K; ++c) {
+          x_ref[c] = use_half ? __half2float(x_half[row * K + c])
+                              : x[row * K + c];
+        }
+        std::vector<float> ref(N);
+        ReferenceDenseLinearBlock256(
+            cs.is_plain8, ci, streams.data(), p8_u8.data(), mat.unit,
+            s_row.data(), sign_in.data(), mat.rot_in, out_signs.data(),
+            mat.rot_out, N, K, x_ref.data(), ref.data());
+        std::vector<float> got_row(got.begin() + row * N,
+                                   got.begin() + (row + 1U) * N);
+        const double rel = MaxRelErr(got_row, ref);
+        if (rel > 5e-3) {
+          std::fprintf(stderr, "FAIL dense %s n=%u row=%u rel=%.6f\n", cs.name,
+                       n, row, rel);
+          return 1;
+        }
+      }
+    }
+
+    (void)hipFree(d_x);
+    (void)hipFree(d_xh);
+    (void)hipFree(d_y);
+    (void)hipFree(const_cast<std::uint32_t*>(mat.streams));
+    (void)hipFree(const_cast<std::int8_t*>(mat.plain8_s8));
+    (void)hipFree(const_cast<__half*>(mat.s_row));
+    (void)hipFree(const_cast<std::uint32_t*>(mat.sign_in));
+    (void)hipFree(const_cast<std::uint32_t*>(mat.out_signs));
+  }
+
+  // Test 2: Fused Gate+Up+GeGLU (mixed codes t4 gate + t6 up, and matched t6+t6)
+  // across n=1, n=5, n=70 (F16 out) + G4LR low-rank delta.
+  {
+    constexpr std::uint32_t N = 256, K = 1024;
+    for (const int code_g : {4, 6}) {
+      const int code_u = 6;
+      const FitqCodeInfo* cig = CodeInfo(static_cast<FitqCode>(code_g));
+      const FitqCodeInfo* ciu = CodeInfo(static_cast<FitqCode>(code_u));
+      std::vector<std::uint32_t> sg(static_cast<std::size_t>(N / 16U) * (K / 16U) * cig->W);
+      std::vector<std::uint32_t> su(static_cast<std::size_t>(N / 16U) * (K / 16U) * ciu->W);
+      for (auto& w : sg) w = RngNext(rng);
+      for (auto& w : su) w = RngNext(rng);
+      std::vector<std::uint16_t> srg(N), sru(N);
+      for (std::uint32_t r = 0; r < N; ++r) {
+        srg[r] = FloatToHalf(0.03F + 0.05F * std::fabs(Uniform(rng, 1.0F)));
+        sru[r] = FloatToHalf(0.03F + 0.05F * std::fabs(Uniform(rng, 1.0F)));
+      }
+      std::vector<std::uint32_t> sin(SignWords(K)), osg(SignWords(N)), osu(SignWords(N));
+      for (auto& w : sin) w = RngNext(rng);
+      for (auto& w : osg) w = RngNext(rng);
+      for (auto& w : osu) w = RngNext(rng);
+
+      rocm::FitqDenseMatrix mg{}, mu{};
+      mg.streams = DeviceUpload(sg);
+      mg.s_row = reinterpret_cast<const __half*>(DeviceUpload(srg));
+      mg.sign_in = DeviceUpload(sin);
+      mg.out_signs = DeviceUpload(osg);
+      mg.unit = 0.015F;
+      mg.c_shift = cig->CentreS8();
+      mg.N = N; mg.K = K; mg.rot_in = 256; mg.rot_out = 128;
+      mg.W = static_cast<std::uint16_t>(cig->W);
+      mg.code = static_cast<std::uint8_t>(code_g);
+
+      mu.streams = DeviceUpload(su);
+      mu.s_row = reinterpret_cast<const __half*>(DeviceUpload(sru));
+      mu.sign_in = mg.sign_in;
+      mu.out_signs = DeviceUpload(osu);
+      mu.unit = 0.012F;
+      mu.c_shift = ciu->CentreS8();
+      mu.N = N; mu.K = K; mu.rot_in = 256; mu.rot_out = 128;
+      mu.W = static_cast<std::uint16_t>(ciu->W);
+      mu.code = static_cast<std::uint8_t>(code_u);
+
+      std::vector<float> x(kMaxRows * K);
+      std::vector<__half> xh(kMaxRows * K);
+      for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] = Uniform(rng, 1.2F);
+        xh[i] = __float2half(x[i]);
+      }
+      float* d_x = DeviceUpload(x);
+      __half* d_xh = DeviceUpload(xh);
+      float* d_out = nullptr;
+      __half* d_out_h = nullptr;
+      (void)hipMalloc(&d_out, kMaxRows * N * sizeof(float));
+      (void)hipMalloc(&d_out_h, kMaxRows * N * sizeof(__half));
+
+      std::vector<float> g1(N);
+      for (const std::uint32_t n : {1U, 5U, 140U}) {
+        const bool pre = (n == 140U);
+        if (!rocm::FitqDenseRotateQuantizeBlock256(
+                pre ? nullptr : d_x, pre ? d_xh : nullptr, pre, mg.sign_in, n,
+                K, 256U, sc, nullptr) ||
+            !rocm::FitqDenseGateUpGeGlu(mg, mu, sc, n, pre ? nullptr : d_out,
+                                        pre ? d_out_h : nullptr, nullptr) ||
+            hipDeviceSynchronize() != hipSuccess) {
+          std::fprintf(stderr, "FAIL dense geglu code_g=%d n=%u\n", code_g, n);
+          return 1;
+        }
+        std::vector<float> got_row(N);
+        if (pre) {
+          std::vector<__half> hh(n * N);
+          (void)hipMemcpy(hh.data(), d_out_h, hh.size() * sizeof(__half),
+                          hipMemcpyDeviceToHost);
+          for (std::uint32_t r = 0; r < N; ++r)
+            got_row[r] = __half2float(hh[(n - 1U) * N + r]);
+        } else {
+          std::vector<float> ff(n * N);
+          (void)hipMemcpy(ff.data(), d_out, ff.size() * sizeof(float),
+                          hipMemcpyDeviceToHost);
+          if (n == 1U) {
+            g1 = ff;
+          } else {
+            for (std::uint32_t r = 0; r < N; ++r) {
+              if (ff[r] != g1[r]) {
+                std::fprintf(stderr,
+                             "FAIL dense geglu MTP bit-exact code_g=%d n=%u "
+                             "row=%u: %g vs %g\n",
+                             code_g, n, r, ff[r], g1[r]);
+                return 1;
+              }
+            }
+          }
+          for (std::uint32_t r = 0; r < N; ++r)
+            got_row[r] = ff[(n - 1U) * N + r];
+        }
+        std::vector<float> x_ref(K);
+        for (std::uint32_t c = 0; c < K; ++c)
+          x_ref[c] = pre ? __half2float(xh[(n - 1U) * K + c])
+                         : x[(n - 1U) * K + c];
+        std::vector<float> rg(N), ru(N), ref(N);
+        ReferenceDenseLinearBlock256(false, cig, sg.data(), nullptr, mg.unit,
+                                     srg.data(), sin.data(), 256U, osg.data(),
+                                     128U, N, K, x_ref.data(), rg.data());
+        ReferenceDenseLinearBlock256(false, ciu, su.data(), nullptr, mu.unit,
+                                     sru.data(), sin.data(), 256U, osu.data(),
+                                     128U, N, K, x_ref.data(), ru.data());
+        for (std::uint32_t r = 0; r < N; ++r)
+          ref[r] = GeluTanh(rg[r]) * ru[r];
+        const double rel = MaxRelErr(got_row, ref);
+        if (rel > (pre ? 1e-2 : 5e-3)) {
+          std::fprintf(stderr, "FAIL dense geglu code_g=%d n=%u rel=%.6f\n",
+                       code_g, n, rel);
+          return 1;
+        }
+      }
+
+      (void)hipFree(d_x);
+      (void)hipFree(d_xh);
+      (void)hipFree(d_out);
+      (void)hipFree(d_out_h);
+      (void)hipFree(const_cast<std::uint32_t*>(mg.streams));
+      (void)hipFree(const_cast<__half*>(mg.s_row));
+      (void)hipFree(const_cast<std::uint32_t*>(mg.sign_in));
+      (void)hipFree(const_cast<std::uint32_t*>(mg.out_signs));
+      (void)hipFree(const_cast<std::uint32_t*>(mu.streams));
+      (void)hipFree(const_cast<__half*>(mu.s_row));
+      (void)hipFree(const_cast<std::uint32_t*>(mu.out_signs));
+    }
+  }
+
+  // Test 3: FitqAddLowRank (G4LR runtime delta).
+  {
+    constexpr std::uint32_t rows = 5, K = 512, H = 384, rank = 8;
+    std::vector<float> x(rows * K), a(rank * K), b(H * rank), y0(rows * H);
+    for (auto& v : x) v = Uniform(rng, 1.0F);
+    for (auto& v : a) v = Uniform(rng, 0.2F);
+    for (auto& v : b) v = Uniform(rng, 0.2F);
+    for (auto& v : y0) v = Uniform(rng, 2.0F);
+    float* d_x = DeviceUpload(x);
+    float* d_a = DeviceUpload(a);
+    float* d_b = DeviceUpload(b);
+    float* d_y = DeviceUpload(y0);
+    constexpr float kScale = 0.75F;
+    if (!rocm::FitqAddLowRank(d_x, nullptr, false, d_a, d_b, kScale, rows, K, H,
+                              rank, sc.lr_tmp, d_y, nullptr) ||
+        hipDeviceSynchronize() != hipSuccess) {
+      std::fprintf(stderr, "FAIL FitqAddLowRank launch\n");
+      return 1;
+    }
+    std::vector<float> got(rows * H);
+    (void)hipMemcpy(got.data(), d_y, got.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    std::vector<float> ref = y0;
+    for (std::uint32_t m = 0; m < rows; ++m) {
+      for (std::uint32_t r = 0; r < rank; ++r) {
+        double dot = 0.0;
+        for (std::uint32_t c = 0; c < K; ++c)
+          dot += static_cast<double>(x[m * K + c]) * a[r * K + c];
+        for (std::uint32_t h = 0; h < H; ++h)
+          ref[m * H + h] += static_cast<float>(kScale * dot * b[h * rank + r]);
+      }
+    }
+    const double rel = MaxRelErr(got, ref);
+    (void)hipFree(d_x);
+    (void)hipFree(d_a);
+    (void)hipFree(d_b);
+    (void)hipFree(d_y);
+    if (rel > 1e-4) {
+      std::fprintf(stderr, "FAIL FitqAddLowRank rel=%.6f\n", rel);
+      return 1;
+    }
+  }
+
+  (void)hipFree(sc.act_i8);
+  (void)hipFree(sc.act_scale);
+  (void)hipFree(sc.act_sum);
+  (void)hipFree(sc.lr_tmp);
+  (void)hipFree(sc.decode_part);
+  std::printf(
+      "PASS dense FITQ ops (all 7 codes + plain8, rot_in=256/2048/4096, "
+      "MTP bit-exact, fused GeGLU, G4LR)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -391,6 +811,8 @@ int main() {
     std::fprintf(stderr, "FAIL relative error exceeded tolerance\n");
     return 1;
   }
-  std::printf("PASS gemma4_fitq_ops_test (all 7 codes, Gemma 4 26B shapes)\n");
+  if (RunDenseFitqTests() != 0)
+    return 1;
+  std::printf("PASS gemma4_fitq_ops_test (all 7 codes, 26B MoE + 31B Dense)\n");
   return 0;
 }

@@ -3077,4 +3077,1422 @@ bool FitqHouseholderRowsF32(float* y, std::uint32_t rows, std::uint32_t H,
   return hipGetLastError() == hipSuccess;
 }
 
+// ============================================================================
+// Dense 2D FITQ projections (Gemma 4 31B, per-256-block dynamic A8)
+// ============================================================================
+namespace {
+
+// ---- Dense Kernel 1a: Zero-LDS register-only rot_in in {1, 64, 128, 256} ----
+// Grid: (K / 256, rows), Block: 32 threads (1 wave32 per 256-element block).
+template <typename InT, int RotIn>
+__global__ __launch_bounds__(32) void FitqDenseRotSmallBlockKernel(
+    const InT* __restrict__ x, const std::uint32_t* __restrict__ sign_in,
+    std::uint32_t K, std::int8_t* __restrict__ act_i8,
+    float* __restrict__ act_scale, std::int32_t* __restrict__ act_sum) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  const int lane = static_cast<int>(threadIdx.x);
+  const std::uint32_t n_blocks = K >> 8;
+  const std::uint32_t base = blk << 8;
+  const InT* x_row = x + static_cast<std::size_t>(row) * K;
+
+  float v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint32_t c =
+        base + static_cast<std::uint32_t>(i * 32) + static_cast<std::uint32_t>(lane);
+    float val = LoadInputF32(x_row, c);
+    if constexpr (RotIn > 1)
+      val *= SignFactor(sign_in, c);
+    v[i] = val;
+  }
+
+  if constexpr (RotIn > 1) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float a = v[i];
+      float b = __shfl_xor(a, 1, 32);
+      a = (lane & 1) ? (b - a) : (a + b);
+      b = __shfl_xor(a, 2, 32);
+      a = (lane & 2) ? (b - a) : (a + b);
+      b = __shfl_xor(a, 4, 32);
+      a = (lane & 4) ? (b - a) : (a + b);
+      b = __shfl_xor(a, 8, 32);
+      a = (lane & 8) ? (b - a) : (a + b);
+      b = __shfl_xor(a, 16, 32);
+      v[i] = (lane & 16) ? (b - a) : (a + b);
+    }
+    if constexpr (RotIn == 64) {
+      constexpr float kInv = 0.125F;
+      float t0 = v[0] + v[1], t1 = v[0] - v[1];
+      float t2 = v[2] + v[3], t3 = v[2] - v[3];
+      float t4 = v[4] + v[5], t5 = v[4] - v[5];
+      float t6 = v[6] + v[7], t7 = v[6] - v[7];
+      v[0] = t0 * kInv; v[1] = t1 * kInv;
+      v[2] = t2 * kInv; v[3] = t3 * kInv;
+      v[4] = t4 * kInv; v[5] = t5 * kInv;
+      v[6] = t6 * kInv; v[7] = t7 * kInv;
+    } else if constexpr (RotIn == 128) {
+      const float kInv = 1.0F / sqrtf(128.0F);
+      float t0 = v[0] + v[1], t1 = v[0] - v[1];
+      float t2 = v[2] + v[3], t3 = v[2] - v[3];
+      float t4 = v[4] + v[5], t5 = v[4] - v[5];
+      float t6 = v[6] + v[7], t7 = v[6] - v[7];
+      v[0] = (t0 + t2) * kInv; v[2] = (t0 - t2) * kInv;
+      v[1] = (t1 + t3) * kInv; v[3] = (t1 - t3) * kInv;
+      v[4] = (t4 + t6) * kInv; v[6] = (t4 - t6) * kInv;
+      v[5] = (t5 + t7) * kInv; v[7] = (t5 - t7) * kInv;
+    } else if constexpr (RotIn == 256) {
+      constexpr float kInv = 0.0625F;
+      float t0 = v[0] + v[1], t1 = v[0] - v[1];
+      float t2 = v[2] + v[3], t3 = v[2] - v[3];
+      float t4 = v[4] + v[5], t5 = v[4] - v[5];
+      float t6 = v[6] + v[7], t7 = v[6] - v[7];
+      float u0 = t0 + t2, u2 = t0 - t2;
+      float u1 = t1 + t3, u3 = t1 - t3;
+      float u4 = t4 + t6, u6 = t4 - t6;
+      float u5 = t5 + t7, u7 = t5 - t7;
+      v[0] = (u0 + u4) * kInv; v[4] = (u0 - u4) * kInv;
+      v[1] = (u1 + u5) * kInv; v[5] = (u1 - u5) * kInv;
+      v[2] = (u2 + u6) * kInv; v[6] = (u2 - u6) * kInv;
+      v[3] = (u3 + u7) * kInv; v[7] = (u3 - u7) * kInv;
+    }
+  }
+
+  float amax = 0.0F;
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    amax = fmaxf(amax, fabsf(v[i]));
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+  amax = fmaxf(amax, 1e-8F);
+  const float inv_s = 127.0F / amax;
+
+  std::int8_t* dst = act_i8 + static_cast<std::size_t>(row) * K + base;
+  std::int32_t sum = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
+    dst[static_cast<std::uint32_t>(i * 32) + static_cast<std::uint32_t>(lane)] =
+        static_cast<std::int8_t>(q);
+    sum += q;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    sum += __shfl_xor(sum, off, 32);
+  if (lane == 0) {
+    const std::size_t bidx = static_cast<std::size_t>(row) * n_blocks + blk;
+    act_scale[bidx] = amax / 127.0F;
+    act_sum[bidx] = sum;
+  }
+}
+
+// ---- Dense Kernel 1b: LDS FWHT for rot_in in {512, 1024, 2048, 4096} ----
+// Grid: (K / rot_in, rows), Block: 256 threads (8 waves).
+template <typename InT>
+__global__ __launch_bounds__(256) void FitqDenseRotLargeBlockKernel(
+    const InT* __restrict__ x, const std::uint32_t* __restrict__ sign_in,
+    std::uint32_t K, std::uint32_t rot_in, std::int8_t* __restrict__ act_i8,
+    float* __restrict__ act_scale, std::int32_t* __restrict__ act_sum) {
+  const std::uint32_t seg = blockIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const std::uint32_t seg_base = seg * rot_in;
+  const std::uint32_t n_blocks = K >> 8;
+  const InT* x_row = x + static_cast<std::size_t>(row) * K;
+
+  __shared__ float s_x[4096];
+  for (std::uint32_t c = static_cast<std::uint32_t>(tid); c < rot_in; c += 256U) {
+    s_x[c] = LoadInputF32(x_row, seg_base + c) * SignFactor(sign_in, seg_base + c);
+  }
+  __syncthreads();
+
+  const std::uint32_t half_b = rot_in >> 1;
+  unsigned shift = 0U;
+  for (std::uint32_t h = 1U; h < rot_in; h <<= 1, ++shift) {
+    const std::uint32_t mask = h - 1U;
+    for (std::uint32_t idx = static_cast<std::uint32_t>(tid); idx < half_b;
+         idx += 256U) {
+      const std::uint32_t grp = idx >> shift;
+      const std::uint32_t j = idx & mask;
+      const std::uint32_t p = (grp << (shift + 1U)) + j;
+      const float a = s_x[p];
+      const float b = s_x[p + h];
+      s_x[p] = a + b;
+      s_x[p + h] = a - b;
+    }
+    __syncthreads();
+  }
+
+  const float inv_sqrt = 1.0F / sqrtf(static_cast<float>(rot_in));
+  const std::uint32_t sub_blocks = rot_in >> 8;
+  std::int8_t* dst_row = act_i8 + static_cast<std::size_t>(row) * K;
+  for (std::uint32_t sb = static_cast<std::uint32_t>(wave); sb < sub_blocks;
+       sb += 8U) {
+    float v[8];
+    float amax = 0.0F;
+    const std::uint32_t s_base = sb << 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float r = s_x[s_base + static_cast<std::uint32_t>(i * 32) +
+                          static_cast<std::uint32_t>(lane)] *
+                      inv_sqrt;
+      v[i] = r;
+      amax = fmaxf(amax, fabsf(r));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+    amax = fmaxf(amax, 1e-8F);
+    const float inv_s = 127.0F / amax;
+
+    const std::uint32_t blk = seg * sub_blocks + sb;
+    std::int8_t* dst = dst_row + (blk << 8);
+    std::int32_t sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      int q = max(-127, min(127, __float2int_rn(v[i] * inv_s)));
+      dst[static_cast<std::uint32_t>(i * 32) + static_cast<std::uint32_t>(lane)] =
+          static_cast<std::int8_t>(q);
+      sum += q;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off, 32);
+    if (lane == 0) {
+      const std::size_t bidx = static_cast<std::size_t>(row) * n_blocks + blk;
+      act_scale[bidx] = amax / 127.0F;
+      act_sum[bidx] = sum;
+    }
+  }
+}
+
+template <typename InT>
+bool LaunchDenseRotate(const InT* x, const std::uint32_t* sign_in,
+                       std::uint32_t rows, std::uint32_t K,
+                       std::uint32_t rot_in, const FitqDenseScratch& scratch,
+                       hipStream_t stream) {
+  const std::uint32_t n_blocks = K >> 8;
+  switch (rot_in) {
+    case 1U:
+      hipLaunchKernelGGL((FitqDenseRotSmallBlockKernel<InT, 1>),
+                         dim3(n_blocks, rows), dim3(32), 0, stream, x, sign_in,
+                         K, scratch.act_i8, scratch.act_scale, scratch.act_sum);
+      return hipGetLastError() == hipSuccess;
+    case 64U:
+      hipLaunchKernelGGL((FitqDenseRotSmallBlockKernel<InT, 64>),
+                         dim3(n_blocks, rows), dim3(32), 0, stream, x, sign_in,
+                         K, scratch.act_i8, scratch.act_scale, scratch.act_sum);
+      return hipGetLastError() == hipSuccess;
+    case 128U:
+      hipLaunchKernelGGL((FitqDenseRotSmallBlockKernel<InT, 128>),
+                         dim3(n_blocks, rows), dim3(32), 0, stream, x, sign_in,
+                         K, scratch.act_i8, scratch.act_scale, scratch.act_sum);
+      return hipGetLastError() == hipSuccess;
+    case 256U:
+      hipLaunchKernelGGL((FitqDenseRotSmallBlockKernel<InT, 256>),
+                         dim3(n_blocks, rows), dim3(32), 0, stream, x, sign_in,
+                         K, scratch.act_i8, scratch.act_scale, scratch.act_sum);
+      return hipGetLastError() == hipSuccess;
+    case 512U:
+    case 1024U:
+    case 2048U:
+    case 4096U:
+      if ((K % rot_in) != 0U)
+        return false;
+      hipLaunchKernelGGL((FitqDenseRotLargeBlockKernel<InT>),
+                         dim3(K / rot_in, rows), dim3(256), 0, stream, x,
+                         sign_in, K, rot_in, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum);
+      return hipGetLastError() == hipSuccess;
+    default:
+      return false;
+  }
+}
+
+// ---- In-register 128-point inverse output rotation (zero LDS) ----
+__device__ __forceinline__ void UnrotateOut128Reg(
+    float v[4], const std::uint32_t* __restrict__ out_signs,
+    std::uint32_t row_base, std::uint32_t rot_out, int lane) {
+  if (rot_out == 128U) {
+    const float inv_sqrt = 1.0F / sqrtf(128.0F);
+    Wht128(v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      v[i] *= inv_sqrt * SignFactor(out_signs, row_base + lane * 4 + i);
+  } else if (rot_out == 64U) {
+    constexpr float kInvSqrt64 = 0.125F;
+    Wht64(v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      v[i] *= kInvSqrt64 * SignFactor(out_signs, row_base + lane * 4 + i);
+  }
+}
+
+// ---- Dense Kernel 2: Zero-LDS Split-K Decode / Verify (1 <= n <= 16) ----
+// Grid: (N / 128, split_k), Block: 128 threads (4 waves, 1 thread/row).
+// Reads activations directly via uniform scalar L1/L2 loads, software-pipelines
+// 1 weight tile ahead, zero LDS and zero barriers. `split_k` depends only on
+// (N, K, part_cap_floats), keeping row 0 bit-exact across n=1..16 for MTP.
+std::uint32_t ChooseDenseDecodeSplitK(std::uint32_t N, std::uint32_t n_blocks,
+                                      std::size_t part_cap_floats,
+                                      bool is_plain8) noexcept {
+  const std::size_t per_sk = static_cast<std::size_t>(16U) * N;
+  if (per_sk == 0U || part_cap_floats < per_sk || n_blocks <= 1U)
+    return 1U;
+  std::uint32_t max_sk = static_cast<std::uint32_t>(part_cap_floats / per_sk);
+  if (max_sk > 8U)
+    max_sk = 8U;
+  if (max_sk > n_blocks)
+    max_sk = n_blocks;
+  // Plain8 uses 16-row workgroups (1 half-wave/row, 256B coalesced burst), so
+  // grid.x = N/16 is already large; prefer split_k=1..2 for sequential row hits.
+  const std::uint32_t n_blks = is_plain8 ? (N >> 4) : (N >> 7);
+  std::uint32_t want = (240U + n_blks - 1U) / n_blks;
+  if (want > max_sk)
+    want = max_sk;
+  if (want < 1U)
+    want = 1U;
+  const std::uint32_t hi = (want + 3U < max_sk) ? (want + 3U) : max_sk;
+  for (std::uint32_t s = want; s <= hi; ++s) {
+    if ((n_blocks % s) == 0U)
+      return s;
+  }
+  if (want > 1U && (n_blocks % (want - 1U)) == 0U)
+    return want - 1U;
+  return want;
+}
+
+// Coalesced plain8 decode: 16 lanes (half-wave) per row read 256 contiguous
+// bytes per 256-block (two 128B cachelines, zero memory amplification).
+// Grid: (N / 16, split_k), Block: 256 threads (16 half-waves = 16 rows).
+template <int MaxM>
+__global__ __launch_bounds__(256) void FitqDensePlain8DecodeSplitK16Kernel(
+    FitqDenseMatrix mat, const std::int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
+    std::uint32_t n, std::uint32_t split_k, float* __restrict__ part_out) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t row = blockIdx.x * 16U + (tid >> 4);
+  const std::uint32_t sk = blockIdx.y;
+  const int sub_lane = static_cast<int>(tid & 15U);
+
+  const std::uint32_t n_blocks = mat.K >> 8;
+  const std::uint32_t nt_k = mat.K >> 4;
+  const auto* row_v4 = reinterpret_cast<const uint4*>(
+      mat.plain8_s8 + static_cast<std::size_t>(row) * mat.K);
+  const auto* act_v4 = reinterpret_cast<const uint4*>(act_i8);
+
+  __shared__ uint4 s_a[MaxM][16];
+  __shared__ float s_sc[MaxM];
+  __shared__ float s_sum[MaxM];
+
+  float acc[MaxM];
+#pragma unroll
+  for (int m = 0; m < MaxM; ++m)
+    acc[m] = 0.0F;
+
+  if (sk < n_blocks) {
+    uint4 cur = row_v4[sk * 16U + static_cast<std::uint32_t>(sub_lane)];
+    for (std::uint32_t b = sk; b < n_blocks; b += split_k) {
+      uint4 nxt;
+      if (b + split_k < n_blocks)
+        nxt = row_v4[(b + split_k) * 16U + static_cast<std::uint32_t>(sub_lane)];
+      if constexpr (MaxM == 1) {
+        const uint4 a4 = act_v4[b * 16U + static_cast<std::uint32_t>(sub_lane)];
+        std::int32_t d = Sdot4(cur.x, a4.x, 0);
+        d = Sdot4(cur.y, a4.y, d);
+        d = Sdot4(cur.z, a4.z, d);
+        d = Sdot4(cur.w, a4.w, d);
+        d += __shfl_xor(d, 8, 32);
+        d += __shfl_xor(d, 4, 32);
+        d += __shfl_xor(d, 2, 32);
+        d += __shfl_xor(d, 1, 32);
+        if (sub_lane == 0) {
+          const float sc = act_scale[b];
+          const float sm = static_cast<float>(act_sum[b]);
+          acc[0] = fmaf(static_cast<float>(d) - mat.c_shift * sm, sc, acc[0]);
+        }
+      } else {
+        // Cooperatively load n x 256B activation chunk into 4 KiB LDS once
+        // for all 16 rows in this workgroup (eliminates 16x L2 amplification).
+        const std::uint32_t m_ld = tid >> 4;
+        const std::uint32_t dt_ld = tid & 15U;
+        if (m_ld < n) {
+          s_a[m_ld][dt_ld] =
+              act_v4[static_cast<std::size_t>(m_ld) * nt_k + b * 16U + dt_ld];
+        }
+        if (tid < n) {
+          const std::size_t bidx = static_cast<std::size_t>(tid) * n_blocks + b;
+          s_sc[tid] = act_scale[bidx];
+          s_sum[tid] = static_cast<float>(act_sum[bidx]);
+        }
+        __syncthreads();
+
+        std::int32_t dot[MaxM];
+#pragma unroll
+        for (int m = 0; m < MaxM; ++m) {
+          if (static_cast<std::uint32_t>(m) < n) {
+            const uint4 a4 = s_a[m][sub_lane];
+            std::int32_t d = Sdot4(cur.x, a4.x, 0);
+            d = Sdot4(cur.y, a4.y, d);
+            d = Sdot4(cur.z, a4.z, d);
+            d = Sdot4(cur.w, a4.w, d);
+            dot[m] = d;
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < MaxM; ++m) {
+          if (static_cast<std::uint32_t>(m) < n) {
+            std::int32_t d = dot[m];
+            d += __shfl_xor(d, 8, 32);
+            d += __shfl_xor(d, 4, 32);
+            d += __shfl_xor(d, 2, 32);
+            d += __shfl_xor(d, 1, 32);
+            if (sub_lane == 0) {
+              acc[m] = fmaf(static_cast<float>(d) - mat.c_shift * s_sum[m],
+                            s_sc[m], acc[m]);
+            }
+          }
+        }
+        __syncthreads();
+      }
+      cur = nxt;
+    }
+  }
+
+  if (sub_lane == 0) {
+    if constexpr (MaxM == 1) {
+      part_out[static_cast<std::size_t>(sk) * mat.N + row] = acc[0];
+    } else {
+#pragma unroll
+      for (int m = 0; m < MaxM; ++m) {
+        if (static_cast<std::uint32_t>(m) < n) {
+          part_out[(static_cast<std::size_t>(sk) * n +
+                    static_cast<std::uint32_t>(m)) *
+                       mat.N +
+                   row] = acc[m];
+        }
+      }
+    }
+  }
+}
+
+template <int Code, int StaticW, bool IsPlain8, int MaxM>
+__global__ __launch_bounds__(128) void FitqDenseDecodeSplitK128Kernel(
+    FitqDenseMatrix mat, const std::int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
+    std::uint32_t n, std::uint32_t split_k, float* __restrict__ part_out) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t sk = blockIdx.y;
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::uint32_t ti = blk * 8U + static_cast<std::uint32_t>(tid >> 4);
+  const int r_in_tile = tid & 15;
+  const int half_base = tid & 16;
+  const std::uint32_t row = blk * 128U + static_cast<std::uint32_t>(tid);
+
+  const std::uint32_t n_blocks = mat.K >> 8;
+  const std::uint32_t nt_k = mat.K >> 4;
+  const auto* act_v4 = reinterpret_cast<const uint4*>(act_i8);
+
+  float acc[MaxM];
+#pragma unroll
+  for (int m = 0; m < MaxM; ++m)
+    acc[m] = 0.0F;
+
+  for (std::uint32_t b = sk; b < n_blocks; b += split_k) {
+    std::int32_t dot[MaxM];
+#pragma unroll
+    for (int m = 0; m < MaxM; ++m)
+      dot[m] = 0;
+
+    if constexpr (IsPlain8) {
+      const auto* row_v4 =
+          reinterpret_cast<const uint4*>(
+              mat.plain8_s8 + static_cast<std::size_t>(row) * mat.K) +
+          b * 16U;
+      uint4 cur = row_v4[0];
+#pragma unroll 1
+      for (std::uint32_t dt = 0; dt < 16U; ++dt) {
+        uint4 nxt;
+        if (dt + 1U < 16U)
+          nxt = row_v4[dt + 1U];
+        const std::uint32_t a_off = b * 16U + dt;
+        if constexpr (MaxM == 1) {
+          const uint4 a4 = act_v4[a_off];
+          dot[0] = Sdot4(cur.x, a4.x, dot[0]);
+          dot[0] = Sdot4(cur.y, a4.y, dot[0]);
+          dot[0] = Sdot4(cur.z, a4.z, dot[0]);
+          dot[0] = Sdot4(cur.w, a4.w, dot[0]);
+        } else {
+#pragma unroll
+          for (int m = 0; m < MaxM; ++m) {
+            if (static_cast<std::uint32_t>(m) < n) {
+              const uint4 a4 =
+                  act_v4[static_cast<std::size_t>(m) * nt_k + a_off];
+              dot[m] = Sdot4(cur.x, a4.x, dot[m]);
+              dot[m] = Sdot4(cur.y, a4.y, dot[m]);
+              dot[m] = Sdot4(cur.z, a4.z, dot[m]);
+              dot[m] = Sdot4(cur.w, a4.w, dot[m]);
+            }
+          }
+        }
+        cur = nxt;
+      }
+    } else {
+      const std::uint64_t row_tile_base =
+          static_cast<std::uint64_t>(ti) * nt_k +
+          static_cast<std::uint64_t>(b) * 16U;
+      TileWords cur = LoadTileWordsStatic<Code>(
+          mat.streams + row_tile_base * static_cast<std::uint64_t>(StaticW),
+          r_in_tile);
+#pragma unroll 1
+      for (std::uint32_t dt = 0; dt < 16U; ++dt) {
+        TileWords nxt;
+        if (dt + 1U < 16U) {
+          nxt = LoadTileWordsStatic<Code>(
+              mat.streams +
+                  (row_tile_base + dt + 1U) * static_cast<std::uint64_t>(StaticW),
+              r_in_tile);
+        }
+        std::uint32_t q[4];
+        DecodeTileFromWordsStatic<Code>(cur, r_in_tile, half_base, q);
+        const std::uint32_t a_off = b * 16U + dt;
+        if constexpr (MaxM == 1) {
+          const uint4 a4 = act_v4[a_off];
+          dot[0] = Sdot4(q[0], a4.x, dot[0]);
+          dot[0] = Sdot4(q[1], a4.y, dot[0]);
+          dot[0] = Sdot4(q[2], a4.z, dot[0]);
+          dot[0] = Sdot4(q[3], a4.w, dot[0]);
+        } else {
+#pragma unroll
+          for (int m = 0; m < MaxM; ++m) {
+            if (static_cast<std::uint32_t>(m) < n) {
+              const uint4 a4 =
+                  act_v4[static_cast<std::size_t>(m) * nt_k + a_off];
+              dot[m] = Sdot4(q[0], a4.x, dot[m]);
+              dot[m] = Sdot4(q[1], a4.y, dot[m]);
+              dot[m] = Sdot4(q[2], a4.z, dot[m]);
+              dot[m] = Sdot4(q[3], a4.w, dot[m]);
+            }
+          }
+        }
+        cur = nxt;
+      }
+    }
+
+    if constexpr (MaxM == 1) {
+      const float sc = act_scale[b];
+      const float sm = static_cast<float>(act_sum[b]);
+      acc[0] = fmaf(static_cast<float>(dot[0]) - mat.c_shift * sm, sc, acc[0]);
+    } else {
+#pragma unroll
+      for (int m = 0; m < MaxM; ++m) {
+        if (static_cast<std::uint32_t>(m) < n) {
+          const std::size_t bidx = static_cast<std::size_t>(m) * n_blocks + b;
+          const float sc = act_scale[bidx];
+          const float sm = static_cast<float>(act_sum[bidx]);
+          acc[m] =
+              fmaf(static_cast<float>(dot[m]) - mat.c_shift * sm, sc, acc[m]);
+        }
+      }
+    }
+  }
+
+  if constexpr (MaxM == 1) {
+    part_out[static_cast<std::size_t>(sk) * mat.N + row] = acc[0];
+  } else {
+#pragma unroll
+    for (int m = 0; m < MaxM; ++m) {
+      if (static_cast<std::uint32_t>(m) < n) {
+        part_out[(static_cast<std::size_t>(sk) * n +
+                  static_cast<std::uint32_t>(m)) *
+                     mat.N +
+                 row] = acc[m];
+      }
+    }
+  }
+}
+
+// ---- Dense Kernel 2b: Zero-LDS 1-Wave Split-K Reduce + R_out^-1 ----
+// Grid: (N / 128, n), Block: 32 threads (1 wave, 0 LDS).
+__global__ __launch_bounds__(32) void FitqDenseDecodeReduce128Kernel(
+    FitqDenseMatrix mat, const float* __restrict__ part, std::uint32_t n,
+    std::uint32_t split_k, float* __restrict__ y_out) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t m = blockIdx.y;
+  const int lane = static_cast<int>(threadIdx.x);
+  const std::uint32_t row_base = blk * 128U;
+
+  float v[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  for (std::uint32_t sk = 0; sk < split_k; ++sk) {
+    const float4 p = reinterpret_cast<const float4*>(
+        part + (static_cast<std::size_t>(sk) * n + m) * mat.N + row_base)[lane];
+    v[0] += p.x;
+    v[1] += p.y;
+    v[2] += p.z;
+    v[3] += p.w;
+  }
+  const float4 sr = LoadVec4F32(mat.s_row + row_base, lane);
+  v[0] *= mat.unit * sr.x;
+  v[1] *= mat.unit * sr.y;
+  v[2] *= mat.unit * sr.z;
+  v[3] *= mat.unit * sr.w;
+
+  UnrotateOut128Reg(v, mat.out_signs, row_base, mat.rot_out, lane);
+
+  reinterpret_cast<float4*>(
+      y_out + static_cast<std::size_t>(m) * mat.N + row_base)[lane] =
+      make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// ---- Dense Kernel 2c: Zero-LDS 1-Wave Split-K Reduce + R_out^-1 + GeGLU ----
+// Grid: (N / 128, n), Block: 32 threads (1 wave, 0 LDS).
+__global__ __launch_bounds__(32) void FitqDenseDecodeReduceGeGlu128Kernel(
+    FitqDenseMatrix gate, FitqDenseMatrix up,
+    const float* __restrict__ part_g, const float* __restrict__ part_u,
+    std::uint32_t n, std::uint32_t split_k, float* __restrict__ out_f32) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t m = blockIdx.y;
+  const int lane = static_cast<int>(threadIdx.x);
+  const std::uint32_t row_base = blk * 128U;
+
+  float vg[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  float vu[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  for (std::uint32_t sk = 0; sk < split_k; ++sk) {
+    const std::size_t off =
+        (static_cast<std::size_t>(sk) * n + m) * gate.N + row_base;
+    const float4 pg = reinterpret_cast<const float4*>(part_g + off)[lane];
+    const float4 pu = reinterpret_cast<const float4*>(part_u + off)[lane];
+    vg[0] += pg.x;
+    vg[1] += pg.y;
+    vg[2] += pg.z;
+    vg[3] += pg.w;
+    vu[0] += pu.x;
+    vu[1] += pu.y;
+    vu[2] += pu.z;
+    vu[3] += pu.w;
+  }
+  const float4 srg = LoadVec4F32(gate.s_row + row_base, lane);
+  const float4 sru = LoadVec4F32(up.s_row + row_base, lane);
+  vg[0] *= gate.unit * srg.x;
+  vg[1] *= gate.unit * srg.y;
+  vg[2] *= gate.unit * srg.z;
+  vg[3] *= gate.unit * srg.w;
+  vu[0] *= up.unit * sru.x;
+  vu[1] *= up.unit * sru.y;
+  vu[2] *= up.unit * sru.z;
+  vu[3] *= up.unit * sru.w;
+
+  UnrotateOut128Reg(vg, gate.out_signs, row_base, gate.rot_out, lane);
+  UnrotateOut128Reg(vu, up.out_signs, row_base, up.rot_out, lane);
+
+  reinterpret_cast<float4*>(
+      out_f32 + static_cast<std::size_t>(m) * gate.N + row_base)[lane] =
+      make_float4(GeluTanhMul(vg[0], vu[0]), GeluTanhMul(vg[1], vu[1]),
+                  GeluTanhMul(vg[2], vu[2]), GeluTanhMul(vg[3], vu[3]));
+}
+
+// ---- Dense Kernel 3: Prefill (rows > 16) via WmmaI8 (BM=128, BN=128, BK=8) ----
+
+constexpr std::uint32_t kDensePrefillTileRows = 128U;
+constexpr std::uint32_t kDensePrefillBkTiles = 8U;
+
+__device__ __forceinline__ void WmmaChunkDensePlain8(
+    const std::int8_t* __restrict__ plain8_s8,
+    const int32x4_t (&s_b)[kDensePrefillBkTiles][8][16], std::uint32_t ti,
+    int sub_lane, int half_id, std::uint32_t nt_k, std::uint32_t tj0,
+    std::uint32_t n_tj, int live_tok_tiles, int32x8_t acc[8]) {
+  const std::uint32_t row = ti * 16U + static_cast<std::uint32_t>(sub_lane);
+  const auto* row_v4 =
+      reinterpret_cast<const int32x4_t*>(
+          plain8_s8 + static_cast<std::size_t>(row) * (nt_k * 16U)) +
+      tj0;
+#pragma clang loop unroll(disable)
+  for (std::uint32_t dt = 0; dt < n_tj; dt += 2U) {
+    const bool has_pair = (dt + 1U < n_tj);
+    const std::uint32_t dt_mine = (half_id == 0 || !has_pair) ? dt : (dt + 1U);
+    const int32x4_t qm = row_v4[dt_mine];
+    int32x4_t qo;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      qo[k] = static_cast<int>(XorLane16U32(static_cast<std::uint32_t>(qm[k])));
+    int32x4_t a0, a1;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      a0[k] = (half_id == 0) ? qm[k] : qo[k];
+      a1[k] = (half_id == 0) ? qo[k] : qm[k];
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (j < live_tok_tiles) {
+        acc[j] = WmmaI8(a0, s_b[dt][j][sub_lane], acc[j]);
+        if (has_pair)
+          acc[j] = WmmaI8(a1, s_b[dt + 1U][j][sub_lane], acc[j]);
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <int Code, int StaticW>
+__device__ __forceinline__ void WmmaChunkDenseTemplated(
+    std::uint8_t dyn_code, std::uint32_t dyn_W,
+    const std::uint32_t* __restrict__ streams,
+    const int32x4_t (&s_b)[kDensePrefillBkTiles][8][16], std::uint32_t ti,
+    int sub_lane, int half_id, int half_base, std::uint32_t nt_k,
+    std::uint32_t tj0, std::uint32_t n_tj, int live_tok_tiles,
+    int32x8_t acc[8]) {
+  const std::uint64_t row_base = static_cast<std::uint64_t>(ti) * nt_k + tj0;
+  const std::uint64_t tile_stride =
+      (Code >= 0) ? static_cast<std::uint64_t>(StaticW)
+                  : static_cast<std::uint64_t>(dyn_W);
+  const auto load_w = [&](const std::uint32_t* ptr) {
+    if constexpr (Code >= 0)
+      return LoadTileWordsStatic<Code>(ptr, sub_lane);
+    else
+      return LoadTileWordsDynamic(dyn_code, ptr, sub_lane);
+  };
+  const auto decode_w = [&](const TileWords& tw, std::uint32_t qm[4]) {
+    if constexpr (Code >= 0)
+      DecodeTileFromWordsStatic<Code>(tw, sub_lane, half_base, qm);
+    else
+      DecodeTileFromWordsDynamic(dyn_code, tw, sub_lane, half_base, qm);
+  };
+
+  const std::uint32_t dt0_mine = (half_id == 0 || n_tj <= 1U) ? 0U : 1U;
+  TileWords cur = load_w(streams + (row_base + dt0_mine) * tile_stride);
+#pragma clang loop unroll(disable)
+  for (std::uint32_t dt = 0; dt < n_tj; dt += 2U) {
+    const bool has_pair = (dt + 1U < n_tj);
+    std::uint32_t qm[4];
+    decode_w(cur, qm);
+    if (dt + 2U < n_tj) {
+      const bool next_pair = (dt + 3U < n_tj);
+      const std::uint32_t dt_next =
+          (half_id == 0 || !next_pair) ? (dt + 2U) : (dt + 3U);
+      cur = load_w(streams + (row_base + dt_next) * tile_stride);
+    }
+    std::uint32_t qo[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      qo[k] = XorLane16U32(qm[k]);
+    int32x4_t a0, a1;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      a0[k] = static_cast<int>(half_id == 0 ? qm[k] : qo[k]);
+      a1[k] = static_cast<int>(half_id == 0 ? qo[k] : qm[k]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (j < live_tok_tiles) {
+        acc[j] = WmmaI8(a0, s_b[dt][j][sub_lane], acc[j]);
+        if (has_pair)
+          acc[j] = WmmaI8(a1, s_b[dt + 1U][j][sub_lane], acc[j]);
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+  }
+}
+
+template <int Code, int StaticW, bool IsPlain8>
+__global__ __launch_bounds__(256, 2) void FitqDensePrefill128Kernel(
+    FitqDenseMatrix mat, const std::int8_t* __restrict__ act_i8,
+    const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
+    std::uint32_t rows, float* __restrict__ y_out) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t m0 = blockIdx.y * kDensePrefillTileRows;
+  if (m0 >= rows)
+    return;
+  const int m_rows = static_cast<int>(min(kDensePrefillTileRows, rows - m0));
+  const int live_tok_tiles = (m_rows + 15) >> 4;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sub_lane = lane & 15;
+  const int half_id = lane >> 4;
+  const int half_base = lane & 16;
+
+  const std::uint32_t n_blocks = mat.K >> 8;
+  const std::uint32_t nt_k = mat.K >> 4;
+  const std::uint32_t ti = blk * 8U + static_cast<std::uint32_t>(wave);
+
+  union SharedBuf {
+    int32x4_t b[kDensePrefillBkTiles][8][16];  // 16 KiB
+    float epi[8][128];                         // 4 KiB
+  };
+  __shared__ SharedBuf sh;
+  __shared__ float s_sc[128];
+  __shared__ float s_sum[128];
+  __shared__ float s_sr[128];
+
+  if (tid < 128) {
+    s_sr[tid] = __half2float(mat.s_row[blk * 128U + static_cast<std::uint32_t>(tid)]) *
+                mat.unit;
+  }
+
+  float acc_f[8][8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+#pragma unroll
+    for (int l = 0; l < 8; ++l)
+      acc_f[j][l] = 0.0F;
+  }
+
+  const auto* act_v4 = reinterpret_cast<const int32x4_t*>(act_i8);
+  const std::uint32_t live_m_padded =
+      static_cast<std::uint32_t>(live_tok_tiles) * 16U;
+  const std::uint32_t total_load = live_m_padded * kDensePrefillBkTiles;
+
+  for (std::uint32_t b = 0; b < n_blocks; ++b) {
+    if (tid < 128) {
+      if (tid < m_rows) {
+        const std::size_t bidx =
+            static_cast<std::size_t>(m0 + static_cast<std::uint32_t>(tid)) *
+                n_blocks +
+            b;
+        s_sc[tid] = act_scale[bidx];
+        s_sum[tid] = static_cast<float>(act_sum[bidx]);
+      } else {
+        s_sc[tid] = 0.0F;
+        s_sum[tid] = 0.0F;
+      }
+    }
+
+    int32x8_t acc_i[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      acc_i[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+    for (std::uint32_t sub = 0; sub < 2U; ++sub) {
+      const std::uint32_t tj0 = b * 16U + sub * 8U;
+      for (std::uint32_t idx = static_cast<std::uint32_t>(tid); idx < total_load;
+           idx += 256U) {
+        const std::uint32_t m = idx >> 3;
+        const std::uint32_t dt = idx & 7U;
+        sh.b[dt][m >> 4][m & 15U] =
+            (static_cast<int>(m) < m_rows)
+                ? act_v4[static_cast<std::size_t>(m0 + m) * nt_k + tj0 + dt]
+                : int32x4_t{0, 0, 0, 0};
+      }
+      __syncthreads();
+
+      if constexpr (IsPlain8) {
+        WmmaChunkDensePlain8(mat.plain8_s8, sh.b, ti, sub_lane, half_id, nt_k,
+                             tj0, 8U, live_tok_tiles, acc_i);
+      } else {
+        WmmaChunkDenseTemplated<Code, StaticW>(
+            mat.code, mat.W, mat.streams, sh.b, ti, sub_lane, half_id,
+            half_base, nt_k, tj0, 8U, live_tok_tiles, acc_i);
+      }
+      if (sub == 0U)
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (j < live_tok_tiles) {
+        const int dm = j * 16 + sub_lane;
+        const float sc = s_sc[dm];
+        const float ct = mat.c_shift * s_sum[dm];
+#pragma unroll
+        for (int l = 0; l < 8; ++l)
+          acc_f[j][l] = fmaf(static_cast<float>(acc_i[j][l]) - ct, sc, acc_f[j][l]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (j >= live_tok_tiles)
+      break;
+#pragma unroll
+    for (int half_t = 0; half_t < 2; ++half_t) {
+      const int tok_group = j * 16 + half_t * 8;
+      if (tok_group >= m_rows)
+        break;
+      const int n_grp = min(8, m_rows - tok_group);
+      const int dm = sub_lane - half_t * 8;
+      if (dm >= 0 && dm < n_grp) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+          const int rl = wave * 16 + 2 * l + half_id;
+          sh.epi[dm][rl] = acc_f[j][l] * s_sr[rl];
+        }
+      }
+      __syncthreads();
+      if (wave < n_grp) {
+        UnrotateOut128Wave(sh.epi[wave], mat.out_signs, blk * 128U, mat.rot_out,
+                           lane);
+        const std::size_t out_row =
+            static_cast<std::size_t>(m0 + tok_group + wave) * mat.N +
+            blk * 128U;
+        reinterpret_cast<float4*>(y_out + out_row)[lane] = make_float4(
+            sh.epi[wave][lane * 4 + 0], sh.epi[wave][lane * 4 + 1],
+            sh.epi[wave][lane * 4 + 2], sh.epi[wave][lane * 4 + 3]);
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// ---- Dense Kernel 3b: Fused gate + up + R_out^-1 + GeGLU Prefill (BM=128, BN=128) ----
+// Block: 512 threads (8 gate waves + 8 up waves).
+template <int Code, int StaticW, bool IsPlain8>
+__global__ __launch_bounds__(512, 1) void FitqDenseGateUpGeGluPrefill128Kernel(
+    FitqDenseMatrix gate, FitqDenseMatrix up,
+    const std::int8_t* __restrict__ act_i8, const float* __restrict__ act_scale,
+    const std::int32_t* __restrict__ act_sum, std::uint32_t rows,
+    float* __restrict__ out_f32, __half* __restrict__ out_f16) {
+  const std::uint32_t blk = blockIdx.x;
+  const std::uint32_t m0 = blockIdx.y * kDensePrefillTileRows;
+  if (m0 >= rows)
+    return;
+  const int m_rows = static_cast<int>(min(kDensePrefillTileRows, rows - m0));
+  const int live_tok_tiles = (m_rows + 15) >> 4;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int is_up = wave >> 3;   // 0 = gate (waves 0..7), 1 = up (waves 8..15)
+  const int r_wave = wave & 7;   // 0..7
+  const int lane = tid & 31;
+  const int sub_lane = lane & 15;
+  const int half_id = lane >> 4;
+  const int half_base = lane & 16;
+
+  const FitqDenseMatrix& mine = is_up ? up : gate;
+  const std::uint32_t n_blocks = gate.K >> 8;
+  const std::uint32_t nt_k = gate.K >> 4;
+  const std::uint32_t ti = blk * 8U + static_cast<std::uint32_t>(r_wave);
+
+  union SharedBuf {
+    int32x4_t b[kDensePrefillBkTiles][8][16];  // 16 KiB
+    struct {
+      float g[8][128];  // 4 KiB
+      float u[8][128];  // 4 KiB
+    } epi;
+  };
+  __shared__ SharedBuf sh;
+  __shared__ float s_sc[128];
+  __shared__ float s_sum[128];
+  __shared__ float s_srg[128];
+  __shared__ float s_sru[128];
+
+  if (tid < 128) {
+    const std::uint32_t r = blk * 128U + static_cast<std::uint32_t>(tid);
+    s_srg[tid] = __half2float(gate.s_row[r]) * gate.unit;
+    s_sru[tid] = __half2float(up.s_row[r]) * up.unit;
+  }
+
+  float acc_f[8][8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+#pragma unroll
+    for (int l = 0; l < 8; ++l)
+      acc_f[j][l] = 0.0F;
+  }
+
+  const auto* act_v4 = reinterpret_cast<const int32x4_t*>(act_i8);
+  const std::uint32_t live_m_padded =
+      static_cast<std::uint32_t>(live_tok_tiles) * 16U;
+  const std::uint32_t total_load = live_m_padded * kDensePrefillBkTiles;
+
+  for (std::uint32_t b = 0; b < n_blocks; ++b) {
+    if (tid < 128) {
+      if (tid < m_rows) {
+        const std::size_t bidx =
+            static_cast<std::size_t>(m0 + static_cast<std::uint32_t>(tid)) *
+                n_blocks +
+            b;
+        s_sc[tid] = act_scale[bidx];
+        s_sum[tid] = static_cast<float>(act_sum[bidx]);
+      } else {
+        s_sc[tid] = 0.0F;
+        s_sum[tid] = 0.0F;
+      }
+    }
+
+    int32x8_t acc_i[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      acc_i[j] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll
+    for (std::uint32_t sub = 0; sub < 2U; ++sub) {
+      const std::uint32_t tj0 = b * 16U + sub * 8U;
+      for (std::uint32_t idx = static_cast<std::uint32_t>(tid); idx < total_load;
+           idx += 512U) {
+        const std::uint32_t m = idx >> 3;
+        const std::uint32_t dt = idx & 7U;
+        sh.b[dt][m >> 4][m & 15U] =
+            (static_cast<int>(m) < m_rows)
+                ? act_v4[static_cast<std::size_t>(m0 + m) * nt_k + tj0 + dt]
+                : int32x4_t{0, 0, 0, 0};
+      }
+      __syncthreads();
+
+      if constexpr (Code >= 0) {
+        if constexpr (IsPlain8) {
+          WmmaChunkDensePlain8(mine.plain8_s8, sh.b, ti, sub_lane, half_id,
+                               nt_k, tj0, 8U, live_tok_tiles, acc_i);
+        } else {
+          WmmaChunkDenseTemplated<Code, StaticW>(
+              mine.code, mine.W, mine.streams, sh.b, ti, sub_lane, half_id,
+              half_base, nt_k, tj0, 8U, live_tok_tiles, acc_i);
+        }
+      } else {
+        if (mine.is_plain8) {
+          WmmaChunkDensePlain8(mine.plain8_s8, sh.b, ti, sub_lane, half_id,
+                               nt_k, tj0, 8U, live_tok_tiles, acc_i);
+        } else {
+          WmmaChunkDenseTemplated<-1, 0>(mine.code, mine.W, mine.streams, sh.b,
+                                         ti, sub_lane, half_id, half_base, nt_k,
+                                         tj0, 8U, live_tok_tiles, acc_i);
+        }
+      }
+      if (sub == 0U)
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      if (j < live_tok_tiles) {
+        const int dm = j * 16 + sub_lane;
+        const float sc = s_sc[dm];
+        const float ct = mine.c_shift * s_sum[dm];
+#pragma unroll
+        for (int l = 0; l < 8; ++l)
+          acc_f[j][l] = fmaf(static_cast<float>(acc_i[j][l]) - ct, sc, acc_f[j][l]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (j >= live_tok_tiles)
+      break;
+#pragma unroll
+    for (int half_t = 0; half_t < 2; ++half_t) {
+      const int tok_group = j * 16 + half_t * 8;
+      if (tok_group >= m_rows)
+        break;
+      const int n_grp = min(8, m_rows - tok_group);
+      const int dm = sub_lane - half_t * 8;
+      if (dm >= 0 && dm < n_grp) {
+        if (is_up == 0) {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            const int rl = r_wave * 16 + 2 * l + half_id;
+            sh.epi.g[dm][rl] = acc_f[j][l] * s_srg[rl];
+          }
+        } else {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            const int rl = r_wave * 16 + 2 * l + half_id;
+            sh.epi.u[dm][rl] = acc_f[j][l] * s_sru[rl];
+          }
+        }
+      }
+      __syncthreads();
+      if (r_wave < n_grp) {
+        if (is_up == 0)
+          UnrotateOut128Wave(sh.epi.g[r_wave], gate.out_signs, blk * 128U,
+                             gate.rot_out, lane);
+        else
+          UnrotateOut128Wave(sh.epi.u[r_wave], up.out_signs, blk * 128U,
+                             up.rot_out, lane);
+      }
+      __syncthreads();
+      if (is_up == 0 && r_wave < n_grp) {
+        const float v0 =
+            GeluTanhMul(sh.epi.g[r_wave][lane * 4 + 0], sh.epi.u[r_wave][lane * 4 + 0]);
+        const float v1 =
+            GeluTanhMul(sh.epi.g[r_wave][lane * 4 + 1], sh.epi.u[r_wave][lane * 4 + 1]);
+        const float v2 =
+            GeluTanhMul(sh.epi.g[r_wave][lane * 4 + 2], sh.epi.u[r_wave][lane * 4 + 2]);
+        const float v3 =
+            GeluTanhMul(sh.epi.g[r_wave][lane * 4 + 3], sh.epi.u[r_wave][lane * 4 + 3]);
+        const std::size_t out_row =
+            static_cast<std::size_t>(m0 + tok_group + r_wave) * gate.N +
+            blk * 128U;
+        if (out_f16 != nullptr) {
+          reinterpret_cast<uint2*>(out_f16 + out_row)[lane] =
+              PackHalf4(v0, v1, v2, v3);
+        } else {
+          reinterpret_cast<float4*>(out_f32 + out_row)[lane] =
+              make_float4(v0, v1, v2, v3);
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// ---- Dense Kernel 4: G4LR low-rank delta `y += scale * (x * A^T) * B^T` ----
+template <typename InT>
+__global__ __launch_bounds__(256) void LowRankProjectAKernel(
+    const InT* __restrict__ x, const float* __restrict__ a_dev, float scale,
+    std::uint32_t K, std::uint32_t rank, float* __restrict__ lr_tmp) {
+  const std::uint32_t r = blockIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const InT* xr = x + static_cast<std::size_t>(row) * K;
+  const float* ar = a_dev + static_cast<std::size_t>(r) * K;
+
+  float acc = 0.0F;
+  for (std::uint32_t c = static_cast<std::uint32_t>(tid); c < K; c += 256U)
+    acc = fmaf(LoadInputF32(xr, c), ar[c], acc);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+
+  __shared__ float s_w[8];
+  if (lane == 0)
+    s_w[wave] = acc;
+  __syncthreads();
+  if (wave == 0) {
+    float tot = (lane < 8) ? s_w[lane] : 0.0F;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+      tot += __shfl_xor(tot, off, 32);
+    if (lane == 0)
+      lr_tmp[static_cast<std::size_t>(row) * rank + r] = scale * tot;
+  }
+}
+
+__global__ __launch_bounds__(256) void LowRankAccumBKernel(
+    const float* __restrict__ b_dev, const float* __restrict__ lr_tmp,
+    std::uint32_t H, std::uint32_t rank, float* __restrict__ y_out) {
+  const std::uint32_t h = blockIdx.x * 256U + threadIdx.x;
+  const std::uint32_t row = blockIdx.y;
+  if (h >= H)
+    return;
+  const float* br = b_dev + static_cast<std::size_t>(h) * rank;
+  const float* tr = lr_tmp + static_cast<std::size_t>(row) * rank;
+  float acc = 0.0F;
+  for (std::uint32_t r = 0; r < rank; ++r)
+    acc = fmaf(br[r], tr[r], acc);
+  y_out[static_cast<std::size_t>(row) * H + h] += acc;
+}
+
+template <int MaxM>
+bool DispatchDenseDecodeSplitK(const FitqDenseMatrix& mat,
+                               const FitqDenseScratch& scratch,
+                               std::uint32_t rows, std::uint32_t split_k,
+                               float* part_out, hipStream_t stream) {
+  if (mat.is_plain8) {
+    hipLaunchKernelGGL((FitqDensePlain8DecodeSplitK16Kernel<MaxM>),
+                       dim3(mat.N >> 4, split_k), dim3(256), 0, stream, mat,
+                       scratch.act_i8, scratch.act_scale, scratch.act_sum, rows,
+                       split_k, part_out);
+    return hipGetLastError() == hipSuccess;
+  }
+  const dim3 grid(mat.N >> 7, split_k);
+  const dim3 block(128);
+  switch (mat.code) {
+    case 6:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<6, 48, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    case 5:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<5, 40, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    case 4:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<4, 32, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    case 3:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<3, 28, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    case 2:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<2, 24, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    case 1:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<1, 20, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+    default:
+      hipLaunchKernelGGL((FitqDenseDecodeSplitK128Kernel<0, 16, false, MaxM>),
+                         grid, block, 0, stream, mat, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, split_k,
+                         part_out);
+      break;
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool LaunchDenseDecodeSplitK(const FitqDenseMatrix& mat,
+                             const FitqDenseScratch& scratch,
+                             std::uint32_t rows, std::uint32_t split_k,
+                             float* part_out, hipStream_t stream) {
+  if (rows == 1U)
+    return DispatchDenseDecodeSplitK<1>(mat, scratch, rows, split_k, part_out,
+                                        stream);
+  if (rows <= 8U)
+    return DispatchDenseDecodeSplitK<8>(mat, scratch, rows, split_k, part_out,
+                                        stream);
+  return DispatchDenseDecodeSplitK<16>(mat, scratch, rows, split_k, part_out,
+                                       stream);
+}
+
+}  // namespace
+
+bool FitqDenseRotateQuantizeBlock256(const float* x_f32, const __half* x_half,
+                                     bool use_half,
+                                     const std::uint32_t* sign_in,
+                                     std::uint32_t rows, std::uint32_t K,
+                                     std::uint32_t rot_in,
+                                     const FitqDenseScratch& scratch,
+                                     hipStream_t stream) {
+  if (rows == 0U || K == 0U || (K & 255U) != 0U || rows > scratch.max_rows ||
+      K > scratch.max_K) {
+    return false;
+  }
+  if (use_half)
+    return LaunchDenseRotate(x_half, sign_in, rows, K, rot_in, scratch, stream);
+  return LaunchDenseRotate(x_f32, sign_in, rows, K, rot_in, scratch, stream);
+}
+
+bool FitqDenseProject(const FitqDenseMatrix& mat,
+                      const FitqDenseScratch& scratch, std::uint32_t rows,
+                      float* y_out, hipStream_t stream) {
+  if (rows == 0U || (mat.N & 127U) != 0U || (mat.K & 255U) != 0U)
+    return false;
+  if (rows <= 16U) {
+    if (scratch.decode_part == nullptr ||
+        scratch.decode_part_floats < static_cast<std::size_t>(16U) * mat.N) {
+      return false;
+    }
+    const std::uint32_t split_k = ChooseDenseDecodeSplitK(
+        mat.N, mat.K >> 8, scratch.decode_part_floats, mat.is_plain8 != 0U);
+    if (!LaunchDenseDecodeSplitK(mat, scratch, rows, split_k,
+                                 scratch.decode_part, stream)) {
+      return false;
+    }
+    hipLaunchKernelGGL(FitqDenseDecodeReduce128Kernel,
+                       dim3(mat.N >> 7, rows), dim3(32), 0, stream, mat,
+                       scratch.decode_part, rows, split_k, y_out);
+    return hipGetLastError() == hipSuccess;
+  }
+
+  const dim3 grid(mat.N >> 7,
+                  (rows + kDensePrefillTileRows - 1U) / kDensePrefillTileRows);
+  const dim3 block(256);
+  if (mat.is_plain8) {
+    hipLaunchKernelGGL((FitqDensePrefill128Kernel<0, 0, true>), grid, block, 0,
+                       stream, mat, scratch.act_i8, scratch.act_scale,
+                       scratch.act_sum, rows, y_out);
+    return hipGetLastError() == hipSuccess;
+  }
+  switch (mat.code) {
+    case 6:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<6, 48, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    case 5:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<5, 40, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    case 4:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<4, 32, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    case 3:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<3, 28, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    case 2:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<2, 24, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    case 1:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<1, 20, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+    default:
+      hipLaunchKernelGGL((FitqDensePrefill128Kernel<0, 16, false>), grid, block,
+                         0, stream, mat, scratch.act_i8, scratch.act_scale,
+                         scratch.act_sum, rows, y_out);
+      break;
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool FitqDenseGateUpGeGlu(const FitqDenseMatrix& gate,
+                          const FitqDenseMatrix& up,
+                          const FitqDenseScratch& scratch, std::uint32_t rows,
+                          float* out_f32, __half* out_f16, hipStream_t stream) {
+  if (rows == 0U || gate.N != up.N || gate.K != up.K || (gate.N & 127U) != 0U ||
+      (gate.K & 255U) != 0U) {
+    return false;
+  }
+  if (rows <= 16U && out_f16 == nullptr) {
+    const std::size_t half_cap =
+        (scratch.decode_part_floats >> 1) & ~static_cast<std::size_t>(127U);
+    if (scratch.decode_part == nullptr ||
+        half_cap < static_cast<std::size_t>(16U) * gate.N) {
+      return false;
+    }
+    const std::uint32_t split_k = ChooseDenseDecodeSplitK(
+        gate.N, gate.K >> 8, half_cap,
+        gate.is_plain8 != 0U && up.is_plain8 != 0U);
+    float* part_g = scratch.decode_part;
+    float* part_u = scratch.decode_part + half_cap;
+    if (!LaunchDenseDecodeSplitK(gate, scratch, rows, split_k, part_g,
+                                 stream) ||
+        !LaunchDenseDecodeSplitK(up, scratch, rows, split_k, part_u, stream)) {
+      return false;
+    }
+    hipLaunchKernelGGL(FitqDenseDecodeReduceGeGlu128Kernel,
+                       dim3(gate.N >> 7, rows), dim3(32), 0, stream, gate, up,
+                       part_g, part_u, rows, split_k, out_f32);
+    return hipGetLastError() == hipSuccess;
+  }
+
+  const dim3 grid(gate.N >> 7,
+                  (rows + kDensePrefillTileRows - 1U) / kDensePrefillTileRows);
+  const dim3 block(512);
+  if (gate.is_plain8 == up.is_plain8 &&
+      (gate.is_plain8 != 0U || gate.code == up.code)) {
+    if (gate.is_plain8) {
+      hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<0, 0, true>),
+                         grid, block, 0, stream, gate, up, scratch.act_i8,
+                         scratch.act_scale, scratch.act_sum, rows, out_f32,
+                         out_f16);
+      return hipGetLastError() == hipSuccess;
+    }
+    switch (gate.code) {
+      case 6:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<6, 48, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      case 5:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<5, 40, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      case 4:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<4, 32, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      case 3:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<3, 28, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      case 2:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<2, 24, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      case 1:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<1, 20, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+      default:
+        hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<0, 16, false>),
+                           grid, block, 0, stream, gate, up, scratch.act_i8,
+                           scratch.act_scale, scratch.act_sum, rows, out_f32,
+                           out_f16);
+        break;
+    }
+  } else {
+    hipLaunchKernelGGL((FitqDenseGateUpGeGluPrefill128Kernel<-1, 0, false>),
+                       grid, block, 0, stream, gate, up, scratch.act_i8,
+                       scratch.act_scale, scratch.act_sum, rows, out_f32,
+                       out_f16);
+  }
+  return hipGetLastError() == hipSuccess;
+}
+
+bool FitqAddLowRank(const float* x_f32, const __half* x_half, bool use_half,
+                    const float* a_dev, const float* b_dev, float scale,
+                    std::uint32_t rows, std::uint32_t K, std::uint32_t H,
+                    std::uint32_t rank, float* lr_tmp, float* y_out,
+                    hipStream_t stream) {
+  if (rows == 0U || rank == 0U || scale == 0.0F || a_dev == nullptr ||
+      b_dev == nullptr || lr_tmp == nullptr) {
+    return true;
+  }
+  if (use_half) {
+    hipLaunchKernelGGL((LowRankProjectAKernel<__half>), dim3(rank, rows),
+                       dim3(256), 0, stream, x_half, a_dev, scale, K, rank,
+                       lr_tmp);
+  } else {
+    hipLaunchKernelGGL((LowRankProjectAKernel<float>), dim3(rank, rows),
+                       dim3(256), 0, stream, x_f32, a_dev, scale, K, rank,
+                       lr_tmp);
+  }
+  if (hipGetLastError() != hipSuccess)
+    return false;
+  hipLaunchKernelGGL(LowRankAccumBKernel, dim3((H + 255U) / 256U, rows),
+                     dim3(256), 0, stream, b_dev, lr_tmp, H, rank, y_out);
+  return hipGetLastError() == hipSuccess;
+}
+
+namespace {
+__global__ __launch_bounds__(256) void XorBytes80Kernel(std::uint32_t* p,
+                                                        std::size_t nwords) {
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < nwords; i += stride) {
+    p[i] ^= 0x80808080U;
+  }
+}
+}  // namespace
+
+bool FitqXorBytes80(void* data, std::size_t nbytes, hipStream_t stream) {
+  if (data == nullptr || nbytes == 0U)
+    return true;
+  if ((nbytes & 3U) != 0U)
+    return false;
+  const std::size_t nwords = nbytes >> 2;
+  const std::size_t grid_sz = (nwords + 255U) / 256U;
+  const std::uint32_t blocks =
+      static_cast<std::uint32_t>(grid_sz < 4096U ? grid_sz : 4096U);
+  hipLaunchKernelGGL(XorBytes80Kernel, dim3(blocks), dim3(256), 0, stream,
+                     static_cast<std::uint32_t*>(data), nwords);
+  return hipGetLastError() == hipSuccess;
+}
+
 }  // namespace gufo::ext::gemma4_fitq::rocm

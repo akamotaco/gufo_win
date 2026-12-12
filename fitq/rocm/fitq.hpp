@@ -161,4 +161,77 @@ bool FitqMoeDownPrefillHalf(const FitqExpertStack& down, const __half* x_half,
 bool FitqHouseholderRowsF32(float* y, std::uint32_t rows, std::uint32_t H,
                             const float* v_unit, float lam, hipStream_t stream);
 
+// ---- Dense 2D FITQ projections (Gemma 4 31B, per-256-block A8) ----
+
+/// Resident device view of one FITQ dense 2D projection (`packed` or `plain8`).
+struct FitqDenseMatrix {
+  const std::uint32_t* streams{nullptr};    // packed tile streams (null if plain8)
+  const std::int8_t* plain8_s8{nullptr};    // [N][K] pre-XOR'd int8 (null if packed)
+  const __half* s_row{nullptr};             // [N] FP16 row scales
+  const std::uint32_t* sign_in{nullptr};    // [K/32] bit-packed input signs (null if rot_in==1)
+  const std::uint32_t* out_signs{nullptr};  // [N/32] bit-packed output signs (null if rot_out==1)
+  float unit{1.0F};                         // 1.0f for plain8
+  float c_shift{0.0F};                      // c256_s8 / 256.0f (0.0f for plain8)
+  std::uint32_t N{0};                       // output rows (multiple of 128)
+  std::uint32_t K{0};                       // input cols (multiple of 256)
+  std::uint32_t rot_in{1};                  // 1, 64, 128, 256, 512, 1024, 2048, 4096
+  std::uint32_t rot_out{1};                 // 1, 64, 128
+  std::uint16_t W{0};                       // u32 words per 16x16 tile (0 for plain8)
+  std::uint8_t code{0};                     // FitqCode (0..6 for packed)
+  std::uint8_t is_plain8{0};                // 1 if plain8_s8, 0 if packed
+};
+
+/// Reusable device scratch for per-256-block rotated A8 activations + G4LR tmp
+/// + split-K decode partial reduction buffers.
+struct FitqDenseScratch {
+  std::int8_t* act_i8{nullptr};       // [max_rows][max_K]
+  float* act_scale{nullptr};          // [max_rows][max_K / 256]
+  std::int32_t* act_sum{nullptr};     // [max_rows][max_K / 256]
+  float* lr_tmp{nullptr};             // [max_rows][max_rank]
+  float* decode_part{nullptr};        // split-K partial sums for decode (n <= 16)
+  std::size_t decode_part_floats{0};  // capacity of `decode_part` in floats
+  std::uint32_t max_rows{0};
+  std::uint32_t max_K{0};             // multiple of 256
+  std::uint32_t max_rank{0};
+};
+
+/// Applies R_in(x) = had_{rot_in}(sign_in * x) and per-256-block dynamic A8
+/// quantization into `scratch`. Supports `K % 256 == 0` and
+/// `rot_in in {1, 64, 128, 256, 512, 1024, 2048, 4096}`.
+bool FitqDenseRotateQuantizeBlock256(const float* x_f32, const __half* x_half,
+                                     bool use_half,
+                                     const std::uint32_t* sign_in,
+                                     std::uint32_t rows, std::uint32_t K,
+                                     std::uint32_t rot_in,
+                                     const FitqDenseScratch& scratch,
+                                     hipStream_t stream);
+
+/// Dense FITQ matrix multiply on pre-rotated per-256-block `scratch`
+/// activations (`1 <= rows <= 16` decode/verify via Sdot4, `rows > 16` prefill
+/// via WmmaI8). Writes FP32 `[rows][mat.N]` to `y_out`.
+bool FitqDenseProject(const FitqDenseMatrix& mat,
+                      const FitqDenseScratch& scratch, std::uint32_t rows,
+                      float* y_out, hipStream_t stream);
+
+/// Fused dense FITQ `gate + up + R_out^-1 + GeGLU` on pre-rotated per-256-block
+/// `scratch` activations (`gate` and `up` share `N`, `K`, and `scratch`).
+/// When `out_f16 != nullptr` (prefill), writes binary16 `[rows][gate.N]`;
+/// otherwise writes FP32 `[rows][gate.N]` to `out_f32`.
+bool FitqDenseGateUpGeGlu(const FitqDenseMatrix& gate,
+                          const FitqDenseMatrix& up,
+                          const FitqDenseScratch& scratch, std::uint32_t rows,
+                          float* out_f32, __half* out_f16, hipStream_t stream);
+
+/// Adds low-rank delta `y += scale * (x * A^T) * B^T` in FP32 for optional
+/// runtime G4LR abliteration (`A: [rank][K]`, `B: [H][rank]`).
+bool FitqAddLowRank(const float* x_f32, const __half* x_half, bool use_half,
+                    const float* a_dev, const float* b_dev, float scale,
+                    std::uint32_t rows, std::uint32_t K, std::uint32_t H,
+                    std::uint32_t rank, float* lr_tmp, float* y_out,
+                    hipStream_t stream);
+
+/// In-place XOR 0x80 on `nbytes` device bytes (converts raw FITQ `plain8`
+/// uint8 payload uploaded via async DMA into signed int8 in-place on GPU).
+bool FitqXorBytes80(void* data, std::size_t nbytes, hipStream_t stream);
+
 }  // namespace gufo::ext::gemma4_fitq::rocm

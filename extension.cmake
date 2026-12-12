@@ -30,6 +30,7 @@ gufo_extension_target(
   NAME gufo_gemma4_fitq_hip
   SOURCES
     gemma4/bind.cpp
+    gemma4/dense.cpp
     gemma4/experts.cpp
     gemma4/provider.cpp
   LINK_LIBRARIES

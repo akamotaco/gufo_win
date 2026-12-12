@@ -17,6 +17,7 @@
 #include "fitq/format.hpp"
 #include "fitq/reference.hpp"
 #include "gemma4/config_json.hpp"
+#include "gemma4/dense.hpp"
 #include "gemma4/experts.hpp"
 #include "gemma4/tokenizer_json.hpp"
 #include "hip/kernels.hpp"
@@ -639,6 +640,13 @@ std::optional<ExternalModelSource> LoadGemma4FitqSource(
           : std::string("model.norm.weight");
   w.output_norm = b.ExactF32(norm_name, config.hidden_size);
 
+  const bool force_dense_q8 = [] {
+    const char* env = std::getenv("GUFO_GEMMA4_FITQ_DENSE_Q8");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  const bool use_native_dense =
+      !force_dense_q8 && FitqGemma4Dense::CanServe(*file, config);
+
   w.layers.resize(config.num_layers);
   for (std::uint32_t l = 0; l < config.num_layers && b.ok(); ++l) {
     const std::string p = file->Names().layers + std::to_string(l) + ".";
@@ -650,30 +658,33 @@ std::optional<ExternalModelSource> LoadGemma4FitqSource(
     const std::uint64_t ffn = config.ffn_size;
 
     lw.attn_norm = b.ExactF32(p + "input_layernorm.weight", H);
-    lw.attn_q = b.MatrixQ8_0(p + "self_attn.q_proj.weight", H, qd);
-    lw.attn_k = b.MatrixQ8_0(p + "self_attn.k_proj.weight", H, kvd);
-    lw.attn_v = b.MatrixQ8_0(p + "self_attn.v_proj.weight", H, kvd,
-                             /*required=*/config.IsSliding(l));
     lw.attn_q_norm = b.ExactF32(p + "self_attn.q_norm.weight", hd);
     lw.attn_k_norm = b.ExactF32(p + "self_attn.k_norm.weight", hd);
-    FitqAddLowRank attn_lr{};
-    const bool has_attn_lr = abliterate.FindLowRank(l, 0U, H, qd, &attn_lr);
-    lw.attn_output = b.MatrixQ8_0(p + "self_attn.o_proj.weight", qd, H,
-                                  /*required=*/true, abliterate.VecAttn(l),
-                                  abliterate.LamAttn(l),
-                                  has_attn_lr ? &attn_lr : nullptr);
     lw.post_attn_norm = b.ExactF32(p + "post_attention_layernorm.weight", H);
     lw.ffn_norm = b.ExactF32(p + "pre_feedforward_layernorm.weight", H);
-    lw.ffn_gate = b.MatrixQ8_0(p + "mlp.gate_proj.weight", H, ffn);
-    lw.ffn_up = b.MatrixQ8_0(p + "mlp.up_proj.weight", H, ffn);
-    FitqAddLowRank mlp_lr{};
-    const bool has_mlp_lr = abliterate.FindLowRank(l, 1U, H, ffn, &mlp_lr);
-    lw.ffn_down = b.MatrixQ8_0(p + "mlp.down_proj.weight", ffn, H,
-                               /*required=*/true, abliterate.VecMlp(l),
-                               abliterate.LamMlp(l),
-                               has_mlp_lr ? &mlp_lr : nullptr);
     lw.post_ffn_norm = b.ExactF32(p + "post_feedforward_layernorm.weight", H);
     lw.output_scale = b.ScalarF32(p + "layer_scalar", 1.0F);
+
+    if (!use_native_dense) {
+      lw.attn_q = b.MatrixQ8_0(p + "self_attn.q_proj.weight", H, qd);
+      lw.attn_k = b.MatrixQ8_0(p + "self_attn.k_proj.weight", H, kvd);
+      lw.attn_v = b.MatrixQ8_0(p + "self_attn.v_proj.weight", H, kvd,
+                               /*required=*/config.IsSliding(l));
+      FitqAddLowRank attn_lr{};
+      const bool has_attn_lr = abliterate.FindLowRank(l, 0U, H, qd, &attn_lr);
+      lw.attn_output = b.MatrixQ8_0(p + "self_attn.o_proj.weight", qd, H,
+                                    /*required=*/true, abliterate.VecAttn(l),
+                                    abliterate.LamAttn(l),
+                                    has_attn_lr ? &attn_lr : nullptr);
+      lw.ffn_gate = b.MatrixQ8_0(p + "mlp.gate_proj.weight", H, ffn);
+      lw.ffn_up = b.MatrixQ8_0(p + "mlp.up_proj.weight", H, ffn);
+      FitqAddLowRank mlp_lr{};
+      const bool has_mlp_lr = abliterate.FindLowRank(l, 1U, H, ffn, &mlp_lr);
+      lw.ffn_down = b.MatrixQ8_0(p + "mlp.down_proj.weight", ffn, H,
+                                 /*required=*/true, abliterate.VecMlp(l),
+                                 abliterate.LamMlp(l),
+                                 has_mlp_lr ? &mlp_lr : nullptr);
+    }
 
     if (config.HasExperts()) {
       lw.router = b.ExactF32(p + "router.proj.weight", H, config.num_experts);
@@ -696,7 +707,45 @@ std::optional<ExternalModelSource> LoadGemma4FitqSource(
                           std::chrono::steady_clock::now() - t_dense0)
                           .count();
     std::fprintf(stderr,
-                 "[FITQ-LOAD] Dense + embed + head FWHT->Q8_0: %.1f ms\n", ms);
+                 "[FITQ-LOAD] %s FWHT->Q8_0: %.1f ms\n",
+                 use_native_dense ? "Embed + head (native GPU dense)"
+                                  : "Dense + embed + head",
+                 ms);
+  }
+
+  std::shared_ptr<models::gemma4::rocm::ExternalDense> dense;
+  if (use_native_dense) {
+    const std::uint32_t max_rows =
+        options.prefill_chunk + models::gemma4::rocm::kSplitRows;
+    DenseAbliterateSpec ab_spec{};
+    const DenseAbliterateSpec* ab_ptr = nullptr;
+    if (abliterate.enabled) {
+      ab_spec.scale = abliterate.scale;
+      if (!abliterate.lam_attn.empty()) {
+        ab_spec.lam_attn = &abliterate.lam_attn;
+        ab_spec.v_attn = &abliterate.v_attn;
+      }
+      if (!abliterate.lam_mlp.empty()) {
+        ab_spec.lam_mlp = &abliterate.lam_mlp;
+        ab_spec.v_mlp = &abliterate.v_mlp;
+      }
+      ab_spec.low_rank.reserve(abliterate.low_rank.size());
+      for (const auto& e : abliterate.low_rank) {
+        DenseLowRankSpec s{};
+        s.layer = e.layer;
+        s.target_kind = e.target_kind;
+        s.rows = e.rows;
+        s.cols = e.cols;
+        s.rank = e.rank;
+        s.b = e.b.data();
+        s.a = e.a.data();
+        ab_spec.low_rank.push_back(s);
+      }
+      ab_ptr = &ab_spec;
+    }
+    dense = FitqGemma4Dense::Create(*file, config, max_rows, ab_ptr, error);
+    if (!dense)
+      return std::nullopt;
   }
 
   std::shared_ptr<models::gemma4::rocm::ExternalExperts> experts;
@@ -733,6 +782,7 @@ std::optional<ExternalModelSource> LoadGemma4FitqSource(
   source.weights = std::move(w);
   source.tokenizer = std::move(tokenizer);
   source.external_experts = std::move(experts);
+  source.external_dense = std::move(dense);
   source.host_owner = std::move(host_owner);
   return source;
 }
