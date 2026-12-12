@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "hip/external_dense.hpp"
 #include "hip/external_experts.hpp"
 #include "hip/moe.hpp"
 #include "prefill_weights.hpp"
@@ -81,12 +82,13 @@ public:
       std::string* error_msg = nullptr);
 
   /// Uploads an external-format target whose tensors carry `kHostShard`
-  /// pointers (with optional external routed experts and optional GGUF MTP
-  /// drafter).
+  /// pointers (with optional external routed experts, optional external dense
+  /// layer backend, and optional GGUF MTP drafter).
   [[nodiscard]] static std::unique_ptr<DeviceModel> UploadExternal(
       const ModelWeights& weights,
       std::shared_ptr<ExternalExperts> external_experts,
-      const DraftWeights* draft, const core::GgufReader* draft_reader,
+      std::shared_ptr<ExternalDense> external_dense, const DraftWeights* draft,
+      const core::GgufReader* draft_reader,
       std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
       std::string* error_msg = nullptr);
 
@@ -144,6 +146,10 @@ public:
   [[nodiscard]] ExternalExperts* external_experts() const noexcept {
     return external_experts_.get();
   }
+  /// Optional external dense layer backend (null for native GGUF projections).
+  [[nodiscard]] ExternalDense* external_dense() const noexcept {
+    return external_dense_.get();
+  }
 
 private:
   DeviceModel() = default;
@@ -151,7 +157,8 @@ private:
   [[nodiscard]] static std::unique_ptr<DeviceModel> UploadImpl(
       const ModelWeights& weights, const core::GgufReader* reader,
       std::shared_ptr<ExternalExperts> external_experts,
-      const DraftWeights* draft, const core::GgufReader* draft_reader,
+      std::shared_ptr<ExternalDense> external_dense, const DraftWeights* draft,
+      const core::GgufReader* draft_reader,
       std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
       std::string* error_msg);
 
@@ -168,6 +175,7 @@ private:
   std::size_t draft_row_bytes_{0};
   std::vector<void*> allocations_;
   std::shared_ptr<ExternalExperts> external_experts_;
+  std::shared_ptr<ExternalDense> external_dense_;
   std::size_t bytes_{0};
   std::size_t max_cols_{0};
   std::size_t max_half_cols_{0};

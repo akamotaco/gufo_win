@@ -244,7 +244,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     Fail(error_msg, error);
     return nullptr;
   }
-  return FinishLoad(std::move(m), options, nullptr, nullptr, error_msg);
+  return FinishLoad(std::move(m), options, nullptr, nullptr, nullptr,
+                    error_msg);
 }
 
 std::shared_ptr<Model> Model::LoadExternal(ExternalModelSource source,
@@ -265,12 +266,14 @@ std::shared_ptr<Model> Model::LoadExternal(ExternalModelSource source,
   m->weights_ = std::make_unique<ModelWeights>(std::move(source.weights));
   m->tokenizer_ = std::move(source.tokenizer);
   return FinishLoad(std::move(m), options, std::move(source.external_experts),
-                    &source.host_owner, error_msg);
+                    std::move(source.external_dense), &source.host_owner,
+                    error_msg);
 }
 
 std::shared_ptr<Model> Model::FinishLoad(
     std::shared_ptr<Model> m, const ModelOptions& options,
     std::shared_ptr<rocm::ExternalExperts> external_experts,
+    std::shared_ptr<rocm::ExternalDense> external_dense,
     std::shared_ptr<void>* host_owner, std::string* error_msg) {
   std::string error;
   // 0 asks for the model's native context, as `gufo serve --context 0`.
@@ -337,8 +340,9 @@ std::shared_ptr<Model> Model::FinishLoad(
         m->draft_reader_.get(), draft_order, options.prefill_weights, &error);
   } else {
     m->device_ = rocm::DeviceModel::UploadExternal(
-        *m->weights_, std::move(external_experts), m->draft_weights_.get(),
-        m->draft_reader_.get(), draft_order, options.prefill_weights, &error);
+        *m->weights_, std::move(external_experts), std::move(external_dense),
+        m->draft_weights_.get(), m->draft_reader_.get(), draft_order,
+        options.prefill_weights, &error);
   }
   if (host_owner != nullptr) {
     host_owner->reset();

@@ -308,30 +308,34 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const DraftWeights* draft, const core::GgufReader* draft_reader,
     std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
     std::string* error_msg) {
-  return UploadImpl(weights, &reader, nullptr, draft, draft_reader, draft_order,
-                    prefill_weights, error_msg);
+  return UploadImpl(weights, &reader, nullptr, nullptr, draft, draft_reader,
+                    draft_order, prefill_weights, error_msg);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::UploadExternal(
     const ModelWeights& weights,
     std::shared_ptr<ExternalExperts> external_experts,
-    const DraftWeights* draft, const core::GgufReader* draft_reader,
+    std::shared_ptr<ExternalDense> external_dense, const DraftWeights* draft,
+    const core::GgufReader* draft_reader,
     std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
     std::string* error_msg) {
-  return UploadImpl(weights, nullptr, std::move(external_experts), draft,
-                    draft_reader, draft_order, prefill_weights, error_msg);
+  return UploadImpl(weights, nullptr, std::move(external_experts),
+                    std::move(external_dense), draft, draft_reader, draft_order,
+                    prefill_weights, error_msg);
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
     const ModelWeights& weights, const core::GgufReader* reader,
     std::shared_ptr<ExternalExperts> external_experts,
-    const DraftWeights* draft, const core::GgufReader* draft_reader,
+    std::shared_ptr<ExternalDense> external_dense, const DraftWeights* draft,
+    const core::GgufReader* draft_reader,
     std::span<const std::int32_t> draft_order, PrefillWeights prefill_weights,
     std::string* error_msg) {
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = weights.config;
   m->vocab_ = weights.vocab_size;
   m->external_experts_ = std::move(external_experts);
+  m->external_dense_ = std::move(external_dense);
   std::vector<core::GgufMappedRegion> shards;
   if (reader != nullptr) {
     const auto regions = reader->GetMappedRegions();
@@ -399,6 +403,9 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
   if (m->external_experts_) {
     file_bytes += m->external_experts_->ResidentBytes();
   }
+  if (m->external_dense_) {
+    file_bytes += m->external_dense_->ResidentBytes();
+  }
   const hip::WeightAllocator placement(file_bytes);
   Uploader up{stager.get(), placement,    m->allocations_,
               m->bytes_,    m->max_cols_, error_msg};
@@ -449,8 +456,20 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadImpl(
   if (m->external_experts_) {
     m->bytes_ += m->external_experts_->ResidentBytes();
   }
+  if (m->external_dense_) {
+    m->bytes_ += m->external_dense_->ResidentBytes();
+  }
   m->max_half_cols_ = up.max_half_cols;
-  m->half_prefill_ = m->config_.HasExperts();
+  m->half_prefill_ = m->config_.HasExperts() || m->external_dense_ != nullptr;
+  if (m->external_dense_) {
+    std::size_t widest = std::max<std::size_t>(m->config_.hidden_size,
+                                               m->config_.ffn_size);
+    for (std::uint32_t l = 0; l < m->config_.num_layers; ++l) {
+      widest = std::max<std::size_t>(widest, m->config_.QDim(l));
+    }
+    m->max_cols_ = std::max(m->max_cols_, widest);
+    m->max_half_cols_ = std::max(m->max_half_cols_, widest);
+  }
   if (!m->half_prefill_) {
     // A dense model takes binary16 prefill when every projection has its
     // GEMM; each projection input is then staged as binary16.

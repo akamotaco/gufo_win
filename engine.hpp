@@ -34,6 +34,7 @@ namespace gufo::models::gemma4 {
 namespace rocm {
 class DeviceModel;
 class Executor;
+class ExternalDense;
 class ExternalExperts;
 struct DraftHead;
 struct KvCache;
@@ -48,6 +49,7 @@ struct ExternalModelSource {
   ModelWeights weights;
   std::unique_ptr<Tokenizer> tokenizer;
   std::shared_ptr<rocm::ExternalExperts> external_experts;
+  std::shared_ptr<rocm::ExternalDense> external_dense;
   std::shared_ptr<void> host_owner;
 };
 
@@ -241,6 +243,7 @@ private:
   static std::shared_ptr<Model> FinishLoad(
       std::shared_ptr<Model> m, const ModelOptions& options,
       std::shared_ptr<rocm::ExternalExperts> external_experts,
+      std::shared_ptr<rocm::ExternalDense> external_dense,
       std::shared_ptr<void>* host_owner, std::string* error_msg);
 
   ModelOptions options_;

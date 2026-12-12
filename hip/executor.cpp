@@ -231,9 +231,11 @@ std::vector<std::uint32_t> Executor::KeyWidths(const DeviceModel& model) {
     // One projection feeds K and V: the cache keeps only the rotated key
     // dims; the others are the values scaled by k_norm.
     const std::uint32_t pairs = model.global_rope_pairs();
-    const bool derived = !c.IsSliding(l) && c.HeadDim(l) == 512 &&
-                         model.layers()[l].attn_v.empty() && pairs % 16 == 0 &&
-                         pairs <= kMaxDerivedKeyPairs;
+    const bool no_v = model.external_dense() != nullptr
+                          ? !model.external_dense()->HasV(l)
+                          : model.layers()[l].attn_v.empty();
+    const bool derived = !c.IsSliding(l) && c.HeadDim(l) == 512 && no_v &&
+                         pairs % 16 == 0 && pairs <= kMaxDerivedKeyPairs;
     widths[l] = derived ? c.kv_heads[l] * 2 * pairs : c.KvDim(l);
   }
   return widths;
@@ -871,13 +873,15 @@ void Executor::Forward(std::span<const Segment> segments,
   const auto qkv_fp32 = [&](const DeviceLayer& L) {
     return fp32_input({&L.attn_qkv, &L.attn_q, &L.attn_k, &L.attn_v});
   };
+  rocm::ExternalDense* const ext_dense = model_.external_dense();
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
     const DeviceLayer& L = layers[l];
     const bool sliding = c.IsSliding(l);
     const std::uint32_t dim = c.HeadDim(l);
     // Layer l > 0 of a prefill reads the rows the previous layer's post-FFN
     // norm wrote (Q8_1 or binary16).
-    const void* hq = l == 0                    ? Quantize(h_, n, d)
+    const void* hq = ext_dense != nullptr      ? nullptr
+                     : l == 0                  ? Quantize(h_, n, d)
                      : half_ready              ? x_half_
                      : prefill && !qkv_fp32(L) ? q8_
                                                : Quantize(h_, n, d);
@@ -887,37 +891,49 @@ void Executor::Forward(std::span<const Segment> segments,
     // each; 96 spills into a second), and the split pair measures faster: a
     // fused 12288-row launch of 96 eight-wave blocks walks at 180 GB/s against
     // 190 GB/s for the pair, MTP tg128 d0 31.41 -> 31.21 tok/s.
-    const bool wmma_qkv =
-        n <= kSplitRows && (model_.has_draft() || n >= 6) &&
-        WmmaGemvSupports(L.attn_qkv.type, L.attn_qkv.rows, L.attn_qkv.cols);
-    const bool separate_v =
-        !L.attn_v.empty() && L.attn_qkv.rows == c.QDim(l) + c.KvDim(l);
-    const std::uint32_t qkv_stride =
-        L.attn_qkv.empty() || (separate_v && wmma_qkv) ? 0 : L.attn_qkv.rows;
+    bool separate_v = false;
+    std::uint32_t qkv_stride = 0;
     float* q_source = q_;
     float* k_source = k_;
     float* v_source = k_;
-    // h_packed: the previous layer's norm left h_'s pack (width d); the
-    // first WMMA projection over h_ packs it otherwise, for the rest.
-    if (qkv_stride != 0) {
-      Project(L.attn_qkv, h_, hq, n, k_, h_packed);
-      q_source = k_;
-      k_source = k_ + c.QDim(l);
-      if (separate_v) {
-        v_source = k_ + std::size_t{n} * qkv_stride;
-        Project(L.attn_v, h_, hq, n, v_source,
-                h_packed || WmmaProjection(L.attn_qkv, n));
-      } else {
-        v_source = L.attn_v.empty() ? k_source : k_source + c.KvDim(l);
+    if (ext_dense != nullptr) {
+      const bool use_half = (l > 0) && half_ready;
+      ext_dense->ProjectQkv(l, use_half ? nullptr : h_,
+                            use_half ? x_half_ : nullptr, use_half, n, q_, k_,
+                            v_, stream_);
+      if (ext_dense->HasV(l)) {
+        v_source = v_;
       }
     } else {
-      Project(L.attn_q, h_, hq, n, q_, h_packed);
-      const bool q_packed = h_packed || WmmaProjection(L.attn_q, n);
-      Project(L.attn_k, h_, hq, n, k_, q_packed);
-      if (!L.attn_v.empty()) {
-        Project(L.attn_v, h_, hq, n, v_,
-                q_packed || WmmaProjection(L.attn_k, n));
-        v_source = v_;
+      const bool wmma_qkv =
+          n <= kSplitRows && (model_.has_draft() || n >= 6) &&
+          WmmaGemvSupports(L.attn_qkv.type, L.attn_qkv.rows, L.attn_qkv.cols);
+      separate_v =
+          !L.attn_v.empty() && L.attn_qkv.rows == c.QDim(l) + c.KvDim(l);
+      qkv_stride =
+          L.attn_qkv.empty() || (separate_v && wmma_qkv) ? 0 : L.attn_qkv.rows;
+      // h_packed: the previous layer's norm left h_'s pack (width d); the
+      // first WMMA projection over h_ packs it otherwise, for the rest.
+      if (qkv_stride != 0) {
+        Project(L.attn_qkv, h_, hq, n, k_, h_packed);
+        q_source = k_;
+        k_source = k_ + c.QDim(l);
+        if (separate_v) {
+          v_source = k_ + std::size_t{n} * qkv_stride;
+          Project(L.attn_v, h_, hq, n, v_source,
+                  h_packed || WmmaProjection(L.attn_qkv, n));
+        } else {
+          v_source = L.attn_v.empty() ? k_source : k_source + c.KvDim(l);
+        }
+      } else {
+        Project(L.attn_q, h_, hq, n, q_, h_packed);
+        const bool q_packed = h_packed || WmmaProjection(L.attn_q, n);
+        Project(L.attn_k, h_, hq, n, k_, q_packed);
+        if (!L.attn_v.empty()) {
+          Project(L.attn_v, h_, hq, n, v_,
+                  q_packed || WmmaProjection(L.attn_k, n));
+          v_source = v_;
+        }
       }
     }
     const std::size_t q_row = qkv_stride != 0 ? qkv_stride : c.QDim(l);
@@ -989,9 +1005,14 @@ void Executor::Forward(std::span<const Segment> segments,
       row0 += seg.rows;
     }
 
-    Project(L.attn_output, attn_,
-            half ? x_half_ : Quantize(attn_, n, c.QDim(l)), n, o_,
-            attn_pack.hi != nullptr);
+    if (ext_dense != nullptr) {
+      ext_dense->ProjectAttnOut(l, half ? nullptr : attn_,
+                                half ? x_half_ : nullptr, half, n, o_, stream_);
+    } else {
+      Project(L.attn_output, attn_,
+              half ? x_half_ : Quantize(attn_, n, c.QDim(l)), n, o_,
+              attn_pack.hi != nullptr);
+    }
     // Expert layers also normalize the attention residual for the experts.
     const bool moe =
         !L.gate_up_exps.empty() || model_.external_experts() != nullptr;
@@ -1016,9 +1037,10 @@ void Executor::Forward(std::span<const Segment> segments,
                       half ? x_half_ : nullptr,
                       half && moe ? moe_x_half_ : nullptr, ffn_pack);
     const bool ffn_packed = ffn_pack.hi != nullptr;
-    const void* fq = prefill && !dense_fp32 ? q8_
-                     : half                 ? x_half_
-                                            : Quantize(h_, n, d);
+    const void* fq = ext_dense != nullptr     ? nullptr
+                     : prefill && !dense_fp32 ? q8_
+                     : half                   ? x_half_
+                                              : Quantize(h_, n, d);
     // At grouped widths the experts run beside the dense MLP on their own
     // stream: routing is latency bound, the projections bandwidth bound.
     const bool concurrent = moe && n <= kMaxGroupSlots;
@@ -1028,60 +1050,73 @@ void Executor::Forward(std::span<const Segment> segments,
       Experts(L, l, n, expert_stream_);
       HIP_CHECK(hipEventRecord(expert_join_, expert_stream_));
     }
-    const void* gq = nullptr;
-    const float* down_in = gate_;
-    WmmaPackOut down_pack{};
-    const auto gate_up_half = DenseHalfFormat(L.ffn_gate_up.type);
-    const bool gate_up_packed = PackedPrefill(L.ffn_gate_up, n);
-    const bool gate_up_q8 = L.ffn_gate_up.type == core::GgmlType::kQ8_0;
-    const bool gate_up_f16 = L.ffn_gate_up.type == core::GgmlType::kF16;
-    if (!L.ffn_gate_up.empty() && half &&
-        (gate_up_half || gate_up_packed || gate_up_q8 || gate_up_f16) &&
-        half_only({&L.ffn_down}) &&
-        ((gate_up_packed &&
-          LaunchPackedPrefillGemm(
-              L.ffn_gate_up.prefill_format, L.ffn_gate_up.prefill_layout,
-              L.ffn_gate_up.prefill, fq, nullptr, gate_, n, L.ffn_gate_up.rows,
-              L.ffn_gate_up.cols, stream_, true)) ||
-         (gate_up_half &&
-          LaunchDenseHalfGemm(*gate_up_half, L.ffn_gate_up.data, fq, nullptr,
-                              gate_, n, L.ffn_gate_up.rows, L.ffn_gate_up.cols,
-                              stream_, true, L.ffn_gate_up.grouped)) ||
-         // Q8_0 and binary16: GeGLU of the FP32 [gate | up] sums, as the
-         // separate pass.
-         ((gate_up_q8 || gate_up_f16) && !gate_up_packed &&
-          rocm::DenseF16GeGluGemm(
-              L.ffn_gate_up.data, static_cast<const __half*>(fq),
-              static_cast<__half*>(static_cast<void*>(gate_)), n,
-              L.ffn_gate_up.rows, L.ffn_gate_up.cols, stream_,
-              L.ffn_gate_up.grouped, gate_up_f16)))) {
-      // The GEMM writes GeGLU of each binary16 [gate | up] pair into the
-      // (free) gate rows as the down projection's binary16 input.
-      gq = gate_;
-    } else if (!L.ffn_gate_up.empty() && !prefill) {
-      // One projection writes [gate | up] rows; GeGLU packs its rows for a
-      // WMMA down projection.
-      Project(L.ffn_gate_up, h_, fq, n, gate_, ffn_packed);
-      const bool act_fp32 = !half_only({&L.ffn_down});
-      down_pack = act_fp32 ? PackFor(L.ffn_down, n) : WmmaPackOut{};
-      GeGluPacked(gate_, act_fp32 ? act_ : nullptr, n, c.ffn_size, stream_,
-                  half ? x_half_ : nullptr, down_pack);
-      down_in = act_;
-      gq = half ? x_half_ : Quantize(act_, n, c.ffn_size);
-    } else {
-      Project(L.ffn_gate, h_, fq, n, gate_, ffn_packed);
-      Project(L.ffn_up, h_, fq, n, up_,
-              ffn_packed || WmmaProjection(L.ffn_gate, n));
-      // A binary16 down projection narrows the FP32 GeGLU rows itself.
-      if (prefill && L.ffn_down.type != core::GgmlType::kF16) {
-        GeGluQuantize(gate_, up_, q8_, n, c.ffn_size, stream_);
-        gq = q8_;
+    if (ext_dense != nullptr) {
+      if (half) {
+        ext_dense->ProjectFfnGateUpGeGlu(l, nullptr, x_half_, true, n, nullptr,
+                                         gate_, stream_);
+        ext_dense->ProjectFfnDown(l, nullptr, gate_, true, n, o_, stream_);
       } else {
-        GeGlu(gate_, up_, gate_, std::size_t{n} * c.ffn_size, stream_);
-        gq = Quantize(gate_, n, c.ffn_size);
+        ext_dense->ProjectFfnGateUpGeGlu(l, h_, nullptr, false, n, act_,
+                                         nullptr, stream_);
+        ext_dense->ProjectFfnDown(l, act_, nullptr, false, n, o_, stream_);
       }
+    } else {
+      const void* gq = nullptr;
+      const float* down_in = gate_;
+      WmmaPackOut down_pack{};
+      const auto gate_up_half = DenseHalfFormat(L.ffn_gate_up.type);
+      const bool gate_up_packed = PackedPrefill(L.ffn_gate_up, n);
+      const bool gate_up_q8 = L.ffn_gate_up.type == core::GgmlType::kQ8_0;
+      const bool gate_up_f16 = L.ffn_gate_up.type == core::GgmlType::kF16;
+      if (!L.ffn_gate_up.empty() && half &&
+          (gate_up_half || gate_up_packed || gate_up_q8 || gate_up_f16) &&
+          half_only({&L.ffn_down}) &&
+          ((gate_up_packed &&
+            LaunchPackedPrefillGemm(
+                L.ffn_gate_up.prefill_format, L.ffn_gate_up.prefill_layout,
+                L.ffn_gate_up.prefill, fq, nullptr, gate_, n,
+                L.ffn_gate_up.rows, L.ffn_gate_up.cols, stream_, true)) ||
+           (gate_up_half &&
+            LaunchDenseHalfGemm(*gate_up_half, L.ffn_gate_up.data, fq, nullptr,
+                                gate_, n, L.ffn_gate_up.rows,
+                                L.ffn_gate_up.cols, stream_, true,
+                                L.ffn_gate_up.grouped)) ||
+           // Q8_0 and binary16: GeGLU of the FP32 [gate | up] sums, as the
+           // separate pass.
+           ((gate_up_q8 || gate_up_f16) && !gate_up_packed &&
+            rocm::DenseF16GeGluGemm(
+                L.ffn_gate_up.data, static_cast<const __half*>(fq),
+                static_cast<__half*>(static_cast<void*>(gate_)), n,
+                L.ffn_gate_up.rows, L.ffn_gate_up.cols, stream_,
+                L.ffn_gate_up.grouped, gate_up_f16)))) {
+        // The GEMM writes GeGLU of each binary16 [gate | up] pair into the
+        // (free) gate rows as the down projection's binary16 input.
+        gq = gate_;
+      } else if (!L.ffn_gate_up.empty() && !prefill) {
+        // One projection writes [gate | up] rows; GeGLU packs its rows for a
+        // WMMA down projection.
+        Project(L.ffn_gate_up, h_, fq, n, gate_, ffn_packed);
+        const bool act_fp32 = !half_only({&L.ffn_down});
+        down_pack = act_fp32 ? PackFor(L.ffn_down, n) : WmmaPackOut{};
+        GeGluPacked(gate_, act_fp32 ? act_ : nullptr, n, c.ffn_size, stream_,
+                    half ? x_half_ : nullptr, down_pack);
+        down_in = act_;
+        gq = half ? x_half_ : Quantize(act_, n, c.ffn_size);
+      } else {
+        Project(L.ffn_gate, h_, fq, n, gate_, ffn_packed);
+        Project(L.ffn_up, h_, fq, n, up_,
+                ffn_packed || WmmaProjection(L.ffn_gate, n));
+        // A binary16 down projection narrows the FP32 GeGLU rows itself.
+        if (prefill && L.ffn_down.type != core::GgmlType::kF16) {
+          GeGluQuantize(gate_, up_, q8_, n, c.ffn_size, stream_);
+          gq = q8_;
+        } else {
+          GeGlu(gate_, up_, gate_, std::size_t{n} * c.ffn_size, stream_);
+          gq = Quantize(gate_, n, c.ffn_size);
+        }
+      }
+      Project(L.ffn_down, down_in, gq, n, o_, down_pack.hi != nullptr);
     }
-    Project(L.ffn_down, down_in, gq, n, o_, down_pack.hi != nullptr);
     const bool last = l + 1 == c.num_layers;
     // At decode widths the layer's last norm packs the next layer's input for
     // its WMMA Q/K/V projections (the vocabulary head after the last layer
