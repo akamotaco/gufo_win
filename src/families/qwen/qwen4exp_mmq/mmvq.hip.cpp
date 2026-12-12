@@ -1443,6 +1443,10 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
       launch_moe_grouped<GGML_TYPE_IQ4_XS>(gate, up, input, groups, output, k,
                                            rows, tokens, experts_used,
                                            input_stride, stream);
+    } else if (type == GGML_TYPE_Q6_K) {
+      launch_moe_grouped<GGML_TYPE_Q6_K>(gate, up, input, groups, output, k,
+                                         rows, tokens, experts_used,
+                                         input_stride, stream);
     } else {
       GGML_ASSERT(type == GGML_TYPE_Q5_K);
       launch_moe_grouped<GGML_TYPE_Q5_K>(gate, up, input, groups, output, k,
@@ -1466,6 +1470,11 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
         nullptr, down_q8);
   } else if (type == GGML_TYPE_IQ4_XS) {
     mul_mat_vec_q_moe<GGML_TYPE_IQ4_XS, 2, true><<<grid, block, 0, stream>>>(
+        gate, input, ids, output, k, rows, row_stride, input_stride,
+        rows * experts_used, rows * row_stride, rows, 1, experts_used, up,
+        nullptr, down_q8);
+  } else if (type == GGML_TYPE_Q6_K) {
+    mul_mat_vec_q_moe<GGML_TYPE_Q6_K, 2, true><<<grid, block, 0, stream>>>(
         gate, input, ids, output, k, rows, row_stride, input_stride,
         rows * experts_used, rows * row_stride, rows, 1, experts_used, up,
         nullptr, down_q8);
