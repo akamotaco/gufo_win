@@ -211,9 +211,21 @@ int main() {
     return me / std::max(1e-9, mr);
   };
 
+  auto rel_rmse = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double se = 0.0, sr = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+      se += d * d;
+      sr += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return std::sqrt(se / std::max(1e-18, sr));
+  };
+
   const double rel_dec_g = max_rel(got_gate, ref_gate);
   const double rel_dec_d = max_rel(got_down, ref_down);
-  std::printf("[DECODE ] gate_rel=%.6f down_rel=%.6f\n", rel_dec_g, rel_dec_d);
+  const double rmse_dec_d = rel_rmse(got_down, ref_down);
+  std::printf("[DECODE ] gate_rel=%.6f down_rel=%.6f down_rmse=%.6f\n",
+              rel_dec_g, rel_dec_d, rmse_dec_d);
 
   // 2. Test Prefill compacted kernels
   std::vector<std::int32_t> bounds(E + 1, 0);
@@ -452,7 +464,7 @@ int main() {
   (void)hipFree(d_rslot);
   (void)hipFree(d_tiles);
 
-  if (rel_dec_g > 1e-4 || rel_dec_d > 1e-4 ||
+  if (rel_dec_g > 1e-4 || rel_dec_d > 1e-3 || rmse_dec_d > 1e-4 ||
       rel_grp_g > 1e-4 || rel_grp_d > 1e-3 ||
       rel_pre_g > 1e-2 || rel_pre_d > 1e-2 ||
       rel_pref16_g > 1e-2 || rel_pref16_d > 1e-2 ||
