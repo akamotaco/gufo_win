@@ -1,7 +1,7 @@
-// FITQ ROCm/HIP kernels for AMD gfx11 wave32 (Strix Halo gfx1151) — Gemma 4.
-// Implements §6.2–§6.3 branchless lookup-free trellis decoding with wave32
-// __shfl coalesced tile loading, §7 Hadamard rotations (zero-LDS register
-// Wht64 / Wht128 / Wht256), §9.3 signed A8 int8*int8 dot products via
+// FITQ ROCm/HIP kernels for AMD gfx11 wave32 (Strix Halo gfx1151) ??Gemma 4.
+// Implements 吏?.2?踰?.3 branchless lookup-free trellis decoding with wave32
+// __shfl coalesced tile loading, 吏? Hadamard rotations (zero-LDS register
+// Wht64 / Wht128 / Wht256), 吏?.3 signed A8 int8*int8 dot products via
 // v_dot4_i32_i8 (decode) and RDNA3 matrix-core v_wmma_i32_16x16x16_iu8_w32
 // (BN=64 prefill) with fused Gemma 4 GeGLU epilogue and 64/128-row output
 // blocks.
@@ -145,73 +145,67 @@ __device__ __forceinline__ std::uint32_t DevCoarseQ3(std::uint32_t x,
   return (a & 0x0F0F0F0FU) + ((a >> 4) & 0x0F0F0F0FU) + (b & 0x0F0F0F0FU);
 }
 
+struct TileWords {
+  std::uint32_t w0;
+  std::uint32_t w1;
+  std::uint32_t w2;
+};
+
 template <int Code>
-__device__ __forceinline__ void DecodeTileRowS8(
-    const std::uint32_t* __restrict__ w, int r, int half_base,
-    std::uint32_t q_out[4]) {
-  if constexpr (Code == 0) {
-    const std::uint32_t w0 = w[r];
-    const std::uint32_t wm1 = ShflTile(w0, (r + 15) & 15, half_base);
-    q_out[0] = DevSyav((wm1 << 8) | (w0 >> 24), 0) ^ 0x80808080U;
-    q_out[1] = DevSyav((wm1 << 16) | (w0 >> 16), 1) ^ 0x80808080U;
-    q_out[2] = DevSyav((wm1 << 24) | (w0 >> 8), 2) ^ 0x80808080U;
-    q_out[3] = DevSyav(w0, 3) ^ 0x80808080U;
+__device__ __forceinline__ TileWords LoadTileWordsStatic(
+    const std::uint32_t* __restrict__ w, int r) {
+  TileWords t{0U, 0U, 0U};
+  if constexpr (Code == 4) {
+    t.w0 = w[r];
+    t.w1 = w[16 + r];
+  } else if constexpr (Code == 3) {
+    t.w0 = (r < 12) ? w[r] : 0U;
+    t.w1 = w[12 + r];
+  } else if constexpr (Code == 2) {
+    t.w0 = w[r];
+    t.w1 = (r < 8) ? w[16 + r] : 0U;
+  } else if constexpr (Code == 5) {
+    t.w0 = w[r];
+    t.w1 = w[16 + r];
+    t.w2 = (r < 8) ? w[32 + r] : 0U;
+  } else if constexpr (Code == 0) {
+    t.w0 = w[r];
   } else if constexpr (Code == 1) {
-    const std::uint32_t u0 = w[r];
-    const std::uint32_t u1 = (r < 4) ? w[16 + r] : 0U;
-    const int t0 = r * 4;
+    t.w0 = w[r];
+    t.w1 = (r < 4) ? w[16 + r] : 0U;
+  } else {
+    t.w0 = w[r];
+    const uint2 fw = reinterpret_cast<const uint2*>(w + 16)[r];
+    t.w1 = fw.x;
+    t.w2 = fw.y;
+  }
+  return t;
+}
+
+template <int Code>
+__device__ __forceinline__ void DecodeTileFromWordsStatic(
+    const TileWords& t, int r, int half_base, std::uint32_t q_out[4]) {
+  if constexpr (Code == 4) {
+    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
+    const std::uint32_t xs[4] = {
+        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
+        (wm1 << 24) | (t.w0 >> 8), t.w0};
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
-      int s0 = (t0 + s + 1) * 10 - 32;
-      if (s0 < 0)
-        s0 += 640;
-      const int j = s0 >> 5;
-      const int off = s0 & 31;
-      const int j1 = (j + 1 == 20) ? 0 : (j + 1);
-      const std::uint32_t hi = Fetch20(u0, u1, j, half_base);
-      const std::uint32_t lo = Fetch20(u0, u1, j1, half_base);
-      const std::uint32_t x =
-          (off == 0) ? hi : ((hi << off) | (lo >> (32 - off)));
-      q_out[s] = DevSyav(x, s) ^ 0x80808080U;
+      const std::uint32_t cv = DevCoarseQ3(xs[s], s);
+      const std::uint32_t fv = (t.w1 >> (2 * s)) & 0x03030303U;
+      q_out[s] = cv + (fv << 2);
     }
-  } else if constexpr (Code == 2) {
-    const std::uint32_t u0 = w[r];
-    const std::uint32_t u1 = (r < 8) ? w[16 + r] : 0U;
-    const int g = r >> 1;
-    const bool odd = (r & 1) != 0;
-    const int ia = odd ? (3 * g) : ((g == 0) ? 23 : (3 * g - 1));
-    const int ib = odd ? (3 * g + 1) : (3 * g);
-    const int ic = odd ? (3 * g + 2) : (3 * g + 1);
-    const std::uint32_t a = Fetch24(u0, u1, ia, half_base);
-    const std::uint32_t b = Fetch24(u0, u1, ib, half_base);
-    const std::uint32_t c = Fetch24(u0, u1, ic, half_base);
-    std::uint32_t xs[4];
-    if (!odd) {
-      xs[0] = (a << 12) | (b >> 20);
-      xs[1] = (a << 24) | (b >> 8);
-      xs[2] = (b << 4) | (c >> 28);
-      xs[3] = (b << 16) | (c >> 16);
-    } else {
-      xs[0] = (a << 28) | (b >> 4);
-      xs[1] = (b << 8) | (c >> 24);
-      xs[2] = (b << 20) | (c >> 12);
-      xs[3] = c;
-    }
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
-      q_out[s] = DevSyav(xs[s], s) ^ 0x80808080U;
   } else if constexpr (Code == 3) {
-    const std::uint32_t u0 = (r < 12) ? w[r] : 0U;
-    const std::uint32_t fw = w[12 + r];
     const int g = r >> 2;
     const int m = r & 3;
     const int base = 3 * g;
     const int ia = (m == 0) ? ((base == 0) ? 11 : (base - 1)) : base;
     const int ib = (m == 0) ? base : (base + 1);
     const int ic = base + 2;
-    const std::uint32_t a = ShflTile(u0, ia, half_base);
-    const std::uint32_t b = ShflTile(u0, ib, half_base);
-    const std::uint32_t c = ShflTile(u0, ic, half_base);
+    const std::uint32_t a = ShflTile(t.w0, ia, half_base);
+    const std::uint32_t b = ShflTile(t.w0, ib, half_base);
+    const std::uint32_t c = ShflTile(t.w0, ic, half_base);
     std::uint32_t xs[4];
     if (m == 0) {
       xs[0] = ((a & 0x3FFFFU) << 6) | (b >> 26);
@@ -237,34 +231,42 @@ __device__ __forceinline__ void DecodeTileRowS8(
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
       const std::uint32_t cv = DevCoarseQ2(xs[s], s);
-      const std::uint32_t fv = (fw >> (2 * s)) & 0x03030303U;
+      const std::uint32_t fv = (t.w1 >> (2 * s)) & 0x03030303U;
       q_out[s] = cv + (fv << 2);
     }
-  } else if constexpr (Code == 4) {
-    const std::uint32_t w0 = w[r];
-    const std::uint32_t fw = w[16 + r];
-    const std::uint32_t wm1 = ShflTile(w0, (r + 15) & 15, half_base);
-    const std::uint32_t xs[4] = {
-        (wm1 << 8) | (w0 >> 24), (wm1 << 16) | (w0 >> 16),
-        (wm1 << 24) | (w0 >> 8), w0};
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const std::uint32_t cv = DevCoarseQ3(xs[s], s);
-      const std::uint32_t fv = (fw >> (2 * s)) & 0x03030303U;
-      q_out[s] = cv + (fv << 2);
-    }
-  } else if constexpr (Code == 5) {
-    const std::uint32_t w0 = w[r];
-    const std::uint32_t f0 = w[16 + r];
-    const std::uint32_t f1 = (r < 8) ? w[32 + r] : 0U;
-    const std::uint32_t wm1 = ShflTile(w0, (r + 15) & 15, half_base);
-    const std::uint32_t xs[4] = {
-        (wm1 << 8) | (w0 >> 24), (wm1 << 16) | (w0 >> 16),
-        (wm1 << 24) | (w0 >> 8), w0};
+  } else if constexpr (Code == 2) {
     const int g = r >> 1;
-    const std::uint32_t u0 = Fetch24(f0, f1, 3 * g + 0, half_base);
-    const std::uint32_t u1 = Fetch24(f0, f1, 3 * g + 1, half_base);
-    const std::uint32_t u2 = Fetch24(f0, f1, 3 * g + 2, half_base);
+    const bool odd = (r & 1) != 0;
+    const int ia = odd ? (3 * g) : ((g == 0) ? 23 : (3 * g - 1));
+    const int ib = odd ? (3 * g + 1) : (3 * g);
+    const int ic = odd ? (3 * g + 2) : (3 * g + 1);
+    const std::uint32_t a = Fetch24(t.w0, t.w1, ia, half_base);
+    const std::uint32_t b = Fetch24(t.w0, t.w1, ib, half_base);
+    const std::uint32_t c = Fetch24(t.w0, t.w1, ic, half_base);
+    std::uint32_t xs[4];
+    if (!odd) {
+      xs[0] = (a << 12) | (b >> 20);
+      xs[1] = (a << 24) | (b >> 8);
+      xs[2] = (b << 4) | (c >> 28);
+      xs[3] = (b << 16) | (c >> 16);
+    } else {
+      xs[0] = (a << 28) | (b >> 4);
+      xs[1] = (b << 8) | (c >> 24);
+      xs[2] = (b << 20) | (c >> 12);
+      xs[3] = c;
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+      q_out[s] = DevSyav(xs[s], s) ^ 0x80808080U;
+  } else if constexpr (Code == 5) {
+    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
+    const std::uint32_t xs[4] = {
+        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
+        (wm1 << 24) | (t.w0 >> 8), t.w0};
+    const int g = r >> 1;
+    const std::uint32_t u0 = Fetch24(t.w1, t.w2, 3 * g + 0, half_base);
+    const std::uint32_t u1 = Fetch24(t.w1, t.w2, 3 * g + 1, half_base);
+    const std::uint32_t u2 = Fetch24(t.w1, t.w2, 3 * g + 2, half_base);
     std::uint32_t fvs[4];
     if ((r & 1) == 0) {
       fvs[0] = u0 & 0x07070707U;
@@ -282,21 +284,68 @@ __device__ __forceinline__ void DecodeTileRowS8(
       const std::uint32_t cv = DevCoarseQ3(xs[s], s);
       q_out[s] = ((cv << 2) + 7U * fvs[s]) ^ 0x80808080U;
     }
+  } else if constexpr (Code == 0) {
+    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
+    q_out[0] = DevSyav((wm1 << 8) | (t.w0 >> 24), 0) ^ 0x80808080U;
+    q_out[1] = DevSyav((wm1 << 16) | (t.w0 >> 16), 1) ^ 0x80808080U;
+    q_out[2] = DevSyav((wm1 << 24) | (t.w0 >> 8), 2) ^ 0x80808080U;
+    q_out[3] = DevSyav(t.w0, 3) ^ 0x80808080U;
+  } else if constexpr (Code == 1) {
+    const int t0 = r * 4;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      int s0 = (t0 + s + 1) * 10 - 32;
+      if (s0 < 0)
+        s0 += 640;
+      const int j = s0 >> 5;
+      const int off = s0 & 31;
+      const int j1 = (j + 1 == 20) ? 0 : (j + 1);
+      const std::uint32_t hi = Fetch20(t.w0, t.w1, j, half_base);
+      const std::uint32_t lo = Fetch20(t.w0, t.w1, j1, half_base);
+      const std::uint32_t x =
+          (off == 0) ? hi : ((hi << off) | (lo >> (32 - off)));
+      q_out[s] = DevSyav(x, s) ^ 0x80808080U;
+    }
   } else {
-    const std::uint32_t w0 = w[r];
-    const uint2 fw = reinterpret_cast<const uint2*>(w + 16)[r];
-    const std::uint32_t wm1 = ShflTile(w0, (r + 15) & 15, half_base);
+    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
     const std::uint32_t xs[4] = {
-        (wm1 << 8) | (w0 >> 24), (wm1 << 16) | (w0 >> 16),
-        (wm1 << 24) | (w0 >> 8), w0};
+        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
+        (wm1 << 24) | (t.w0 >> 8), t.w0};
     const std::uint32_t fvs[4] = {
-        fw.x & 0x0F0F0F0FU, (fw.x >> 4) & 0x0F0F0F0FU,
-        fw.y & 0x0F0F0F0FU, (fw.y >> 4) & 0x0F0F0F0FU};
+        t.w1 & 0x0F0F0F0FU, (t.w1 >> 4) & 0x0F0F0F0FU,
+        t.w2 & 0x0F0F0F0FU, (t.w2 >> 4) & 0x0F0F0F0FU};
 #pragma unroll
     for (int s = 0; s < 4; ++s) {
       const std::uint32_t cv = DevCoarseQ3(xs[s], s);
       q_out[s] = ((cv << 2) + 3U * fvs[s]) ^ 0x80808080U;
     }
+  }
+}
+
+__device__ __forceinline__ TileWords LoadTileWordsDynamic(
+    std::uint8_t code, const std::uint32_t* __restrict__ w, int r) {
+  switch (code) {
+    case 4: return LoadTileWordsStatic<4>(w, r);
+    case 5: return LoadTileWordsStatic<5>(w, r);
+    case 3: return LoadTileWordsStatic<3>(w, r);
+    case 6: return LoadTileWordsStatic<6>(w, r);
+    case 2: return LoadTileWordsStatic<2>(w, r);
+    case 1: return LoadTileWordsStatic<1>(w, r);
+    default: return LoadTileWordsStatic<0>(w, r);
+  }
+}
+
+__device__ __forceinline__ void DecodeTileFromWordsDynamic(
+    std::uint8_t code, const TileWords& t, int r, int half_base,
+    std::uint32_t q_out[4]) {
+  switch (code) {
+    case 4: DecodeTileFromWordsStatic<4>(t, r, half_base, q_out); break;
+    case 5: DecodeTileFromWordsStatic<5>(t, r, half_base, q_out); break;
+    case 3: DecodeTileFromWordsStatic<3>(t, r, half_base, q_out); break;
+    case 6: DecodeTileFromWordsStatic<6>(t, r, half_base, q_out); break;
+    case 2: DecodeTileFromWordsStatic<2>(t, r, half_base, q_out); break;
+    case 1: DecodeTileFromWordsStatic<1>(t, r, half_base, q_out); break;
+    default: DecodeTileFromWordsStatic<0>(t, r, half_base, q_out); break;
   }
 }
 
@@ -702,7 +751,7 @@ __global__ __launch_bounds__(128) void FitqRotateQuantizeA8Kernel(
   }
 }
 
-// ---- Dot-product accumulators ----
+// ---- Dot-product accumulators (branchless software-pipelined) ----
 
 template <int Code, int W>
 __device__ __forceinline__ std::int32_t AccumulateRowSingle(
@@ -710,18 +759,30 @@ __device__ __forceinline__ std::int32_t AccumulateRowSingle(
     const std::uint32_t* __restrict__ s_a, std::uint32_t ti, int r,
     int half_base, std::uint32_t nt_k, std::uint32_t tj_start,
     std::uint32_t tj_stride) {
-  std::int32_t acc = 0;
+  if (tj_start >= nt_k)
+    return 0;
   const std::uint64_t row_tile_base = static_cast<std::uint64_t>(ti) * nt_k;
+  const std::uint64_t stride_w = static_cast<std::uint64_t>(tj_stride) * W;
+  const std::uint32_t* tw =
+      expert_streams + (row_tile_base + tj_start) * static_cast<std::uint64_t>(W);
+  const auto* a_v4 = reinterpret_cast<const uint4*>(s_a);
+  TileWords cur = LoadTileWordsStatic<Code>(tw, r);
+  std::int32_t acc = 0;
+#pragma clang loop unroll(disable)
   for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
-    const std::uint32_t* tw =
-        expert_streams + (row_tile_base + tj) * static_cast<std::uint64_t>(W);
+    const std::uint32_t* tw_next =
+        (tj + tj_stride < nt_k) ? (tw + stride_w) : tw;
+    const TileWords nxt = LoadTileWordsStatic<Code>(tw_next, r);
+    __builtin_amdgcn_sched_barrier(0);
     std::uint32_t q[4];
-    DecodeTileRowS8<Code>(tw, r, half_base, q);
-    const std::uint32_t* a = s_a + tj * 4U;
-    acc = Sdot4(q[0], a[0], acc);
-    acc = Sdot4(q[1], a[1], acc);
-    acc = Sdot4(q[2], a[2], acc);
-    acc = Sdot4(q[3], a[3], acc);
+    DecodeTileFromWordsStatic<Code>(cur, r, half_base, q);
+    const uint4 a = a_v4[tj];
+    acc = Sdot4(q[0], a.x, acc);
+    acc = Sdot4(q[1], a.y, acc);
+    acc = Sdot4(q[2], a.z, acc);
+    acc = Sdot4(q[3], a.w, acc);
+    tw = tw_next;
+    cur = nxt;
   }
   return acc;
 }
@@ -757,9 +818,15 @@ __device__ __forceinline__ void UnrotateOut64HalfWave(
   if (rot_out == 64U) {
     constexpr float kInvSqrt64 = 0.125F;
     Wht64(v);
+    const std::uint32_t col0 =
+        row_base + static_cast<std::uint32_t>(sub_lane) * 4U;
+    const std::uint32_t sw = out_signs[col0 >> 5];
+    const std::uint32_t sb = col0 & 31U;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      v[i] *= kInvSqrt64 * SignFactor(out_signs, row_base + sub_lane * 4 + i);
+      v[i] *= ((sw >> (sb + static_cast<std::uint32_t>(i))) & 1U)
+                  ? -kInvSqrt64
+                  : kInvSqrt64;
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i)
@@ -777,23 +844,34 @@ __device__ __forceinline__ void UnrotateOut128Wave(
   if (rot_out == 128U) {
     const float inv_sqrt = 1.0F / sqrtf(128.0F);
     Wht128(v);
+    const std::uint32_t col0 = row_base + static_cast<std::uint32_t>(lane) * 4U;
+    const std::uint32_t sw = out_signs[col0 >> 5];
+    const std::uint32_t sb = col0 & 31U;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      v[i] *= inv_sqrt * SignFactor(out_signs, row_base + lane * 4 + i);
+      v[i] *= ((sw >> (sb + static_cast<std::uint32_t>(i))) & 1U) ? -inv_sqrt
+                                                                   : inv_sqrt;
   } else if (rot_out == 64U) {
     constexpr float kInvSqrt64 = 0.125F;
     Wht64(v);
+    const std::uint32_t col0 = row_base + static_cast<std::uint32_t>(lane) * 4U;
+    const std::uint32_t sw = out_signs[col0 >> 5];
+    const std::uint32_t sb = col0 & 31U;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      v[i] *= kInvSqrt64 * SignFactor(out_signs, row_base + lane * 4 + i);
+      v[i] *= ((sw >> (sb + static_cast<std::uint32_t>(i))) & 1U)
+                  ? -kInvSqrt64
+                  : kInvSqrt64;
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i)
     s_buf[lane * 4 + i] = v[i];
 }
 
-// ---- Kernel 2a: Decode gate_up (64-row block) + R_out^-1 + GeGLU ----
-// Grid: (half_n / 64, slots), Block: 256 threads (4 K-splits x 64 rows).
+// ---- Kernel 2a: Wave-Split Decode gate|up (64-row block) + R_out^-1 + GeGLU ----
+// Grid: (half_n / 64, slots), Block: 256 threads:
+//   waves 0..3 (is_up=0): gate (2 K-splits x 64 rows)
+//   waves 4..7 (is_up=1): up   (2 K-splits x 64 rows)
 // Gemma 4 26B: half_n=704 (11 blocks), K=2816 (176 K-tiles), rot_out=64.
 __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
@@ -811,10 +889,7 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
   const std::uint32_t k_words = st.K >> 2;
 
   __shared__ std::uint32_t s_a[1024];
-  __shared__ std::int32_t s_acc_g[256];
-  __shared__ std::int32_t s_acc_u[256];
-  __shared__ float s_g[64];
-  __shared__ float s_u[64];
+  __shared__ float s_y[2][64];  // reuses slots for ks=1 int32 handoff
 
   const auto* a_src = reinterpret_cast<const std::uint32_t*>(
       act_i8 + static_cast<std::size_t>(tok) * st.K);
@@ -835,33 +910,31 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
 
   const FitqExpertDesc d = st.descs[e];
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int is_up = tid >> 7;
+  const int ks = (tid >> 6) & 1;
   const int row_local = tid & 63;
-  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 6);
-  const std::uint32_t ti_g = blk * 4U + static_cast<std::uint32_t>(row_local >> 4);
-  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
+  const std::uint32_t ti =
+      (is_up ? (half_n >> 4) : 0U) + blk * 4U + static_cast<std::uint32_t>(row_local >> 4);
   const int r_in_tile = row_local & 15;
   const int half_base = tid & 16;
 
-  s_acc_g[tid] = DispatchAccumulateSingle(
-      d.code, e_streams, s_a, ti_g, r_in_tile, half_base, nt_k, ks, 4U);
-  s_acc_u[tid] = DispatchAccumulateSingle(
-      d.code, e_streams, s_a, ti_u, r_in_tile, half_base, nt_k, ks, 4U);
+  const std::int32_t acc = DispatchAccumulateSingle(
+      d.code, e_streams, s_a, ti, r_in_tile, half_base, nt_k,
+      static_cast<std::uint32_t>(ks), 2U);
+
+  if (ks == 1)
+    s_y[is_up][row_local] = __int_as_float(acc);
   __syncthreads();
 
-  if (tid < 64) {
+  if (ks == 0) {
     const float sc = act_scale[tok] * d.unit;
     const float c_term = d.c_shift * static_cast<float>(act_sum[tok]);
     const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-    const std::uint32_t rg = blk * 64U + static_cast<std::uint32_t>(tid);
-    const std::uint32_t ru = half_n + rg;
-    const float tot_g = static_cast<float>(
-        s_acc_g[tid] + s_acc_g[tid + 64] + s_acc_g[tid + 128] +
-        s_acc_g[tid + 192]);
-    const float tot_u = static_cast<float>(
-        s_acc_u[tid] + s_acc_u[tid + 64] + s_acc_u[tid + 128] +
-        s_acc_u[tid + 192]);
-    s_g[tid] = (tot_g - c_term) * sc * __half2float(sr_e[rg]);
-    s_u[tid] = (tot_u - c_term) * sc * __half2float(sr_e[ru]);
+    const std::uint32_t r_glob =
+        (is_up ? half_n : 0U) + blk * 64U + static_cast<std::uint32_t>(row_local);
+    const float tot =
+        static_cast<float>(acc + __float_as_int(s_y[is_up][row_local]));
+    s_y[is_up][row_local] = (tot - c_term) * sc * __half2float(sr_e[r_glob]);
   }
   __syncthreads();
 
@@ -873,7 +946,7 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
             : nullptr;
     const int half_id = tid >> 4;
     const int sub_lane = tid & 15;
-    float* buf = (half_id == 0) ? s_g : s_u;
+    float* buf = (half_id == 0) ? s_y[0] : s_y[1];
     const std::uint32_t row_base =
         (half_id == 0) ? (blk * 64U) : (half_n + blk * 64U);
     UnrotateOut64HalfWave(buf, os_e, row_base, st.rot_out, sub_lane);
@@ -881,8 +954,8 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
   __syncthreads();
 
   if (tid < 64) {
-    const float g = s_g[tid];
-    const float u = s_u[tid];
+    const float g = s_y[0][tid];
+    const float u = s_y[1][tid];
     const std::size_t idx =
         static_cast<std::size_t>(slot) * half_n + blk * 64U + tid;
     if (out_up == nullptr) {
@@ -894,7 +967,7 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecode64Kernel(
   }
 }
 
-// ---- Kernel 2b: Decode gate_up (128-row block) + R_out^-1 + GeGLU ----
+// ---- Kernel 2b: Wave-Split Decode gate|up (128-row block) + R_out^-1 + GeGLU ----
 __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecode128Kernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
     const float* __restrict__ act_scale, const std::int32_t* __restrict__ act_sum,
@@ -911,10 +984,7 @@ __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecode128Kernel(
   const std::uint32_t k_words = st.K >> 2;
 
   __shared__ std::uint32_t s_a[1024];
-  __shared__ std::int32_t s_acc_g[512];
-  __shared__ std::int32_t s_acc_u[512];
-  __shared__ float s_g[128];
-  __shared__ float s_u[128];
+  __shared__ float s_y[2][128];
 
   const auto* a_src = reinterpret_cast<const std::uint32_t*>(
       act_i8 + static_cast<std::size_t>(tok) * st.K);
@@ -935,33 +1005,31 @@ __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecode128Kernel(
 
   const FitqExpertDesc d = st.descs[e];
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int is_up = tid >> 8;
+  const int ks = (tid >> 7) & 1;
   const int row_local = tid & 127;
-  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 7);
-  const std::uint32_t ti_g = blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
-  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
+  const std::uint32_t ti =
+      (is_up ? (half_n >> 4) : 0U) + blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
   const int r_in_tile = row_local & 15;
   const int half_base = tid & 16;
 
-  s_acc_g[tid] = DispatchAccumulateSingle(
-      d.code, e_streams, s_a, ti_g, r_in_tile, half_base, nt_k, ks, 4U);
-  s_acc_u[tid] = DispatchAccumulateSingle(
-      d.code, e_streams, s_a, ti_u, r_in_tile, half_base, nt_k, ks, 4U);
+  const std::int32_t acc = DispatchAccumulateSingle(
+      d.code, e_streams, s_a, ti, r_in_tile, half_base, nt_k,
+      static_cast<std::uint32_t>(ks), 2U);
+
+  if (ks == 1)
+    s_y[is_up][row_local] = __int_as_float(acc);
   __syncthreads();
 
-  if (tid < 128) {
+  if (ks == 0) {
     const float sc = act_scale[tok] * d.unit;
     const float c_term = d.c_shift * static_cast<float>(act_sum[tok]);
     const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-    const std::uint32_t rg = blk * 128U + static_cast<std::uint32_t>(tid);
-    const std::uint32_t ru = half_n + rg;
-    const float tot_g = static_cast<float>(
-        s_acc_g[tid] + s_acc_g[tid + 128] + s_acc_g[tid + 256] +
-        s_acc_g[tid + 384]);
-    const float tot_u = static_cast<float>(
-        s_acc_u[tid] + s_acc_u[tid + 128] + s_acc_u[tid + 256] +
-        s_acc_u[tid + 384]);
-    s_g[tid] = (tot_g - c_term) * sc * __half2float(sr_e[rg]);
-    s_u[tid] = (tot_u - c_term) * sc * __half2float(sr_e[ru]);
+    const std::uint32_t r_glob =
+        (is_up ? half_n : 0U) + blk * 128U + static_cast<std::uint32_t>(row_local);
+    const float tot =
+        static_cast<float>(acc + __float_as_int(s_y[is_up][row_local]));
+    s_y[is_up][row_local] = (tot - c_term) * sc * __half2float(sr_e[r_glob]);
   }
   __syncthreads();
 
@@ -970,15 +1038,15 @@ __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecode128Kernel(
           ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
           : nullptr;
   if (tid < 32) {
-    UnrotateOut128Wave(s_g, os_e, blk * 128U, st.rot_out, tid);
+    UnrotateOut128Wave(s_y[0], os_e, blk * 128U, st.rot_out, tid);
   } else if (tid < 64) {
-    UnrotateOut128Wave(s_u, os_e, half_n + blk * 128U, st.rot_out, tid - 32);
+    UnrotateOut128Wave(s_y[1], os_e, half_n + blk * 128U, st.rot_out, tid - 32);
   }
   __syncthreads();
 
   if (tid < 128) {
-    const float g = s_g[tid];
-    const float u = s_u[tid];
+    const float g = s_y[0][tid];
+    const float u = s_y[1][tid];
     const std::size_t idx =
         static_cast<std::size_t>(slot) * half_n + blk * 128U + tid;
     if (out_up == nullptr) {
@@ -1006,7 +1074,6 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeKernel(
   const std::uint32_t k_words = st.K >> 2;
 
   __shared__ std::uint32_t s_a[1024];
-  __shared__ std::int32_t s_acc[256];
   __shared__ float s_y[128];
 
   const auto* a_src = reinterpret_cast<const std::uint32_t*>(
@@ -1029,17 +1096,20 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeKernel(
   const int r_in_tile = row_local & 15;
   const int half_base = tid & 16;
 
-  s_acc[tid] = DispatchAccumulateSingle(
+  const std::int32_t acc = DispatchAccumulateSingle(
       d.code, e_streams, s_a, ti, r_in_tile, half_base, nt_k, ks, 2U);
+
+  if (ks == 1U)
+    s_y[row_local] = __int_as_float(acc);
   __syncthreads();
 
-  if (tid < 128) {
+  if (ks == 0U) {
     const float sc = act_scale[slot] * d.unit;
     const float c_term = d.c_shift * static_cast<float>(act_sum[slot]);
     const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-    const std::uint32_t r_glob = blk * 128U + static_cast<std::uint32_t>(tid);
-    const float tot = static_cast<float>(s_acc[tid] + s_acc[tid + 128]);
-    s_y[tid] = (tot - c_term) * sc * __half2float(sr_e[r_glob]);
+    const std::uint32_t r_glob = blk * 128U + static_cast<std::uint32_t>(row_local);
+    const float tot = static_cast<float>(acc + __float_as_int(s_y[row_local]));
+    s_y[row_local] = (tot - c_term) * sc * __half2float(sr_e[r_glob]);
   }
   __syncthreads();
 
@@ -1159,63 +1229,87 @@ __device__ __forceinline__ void AccumulateRowGrouped(
     const std::uint32_t s_a[MaxGroup][MaxKWords], int m, std::uint32_t ti,
     int r, int half_base, std::uint32_t nt_k, std::uint32_t tj_start,
     std::uint32_t tj_stride, std::int32_t acc[MaxGroup]) {
-  const std::uint64_t row_tile_base = static_cast<std::uint64_t>(ti) * nt_k;
-  if (m == 1) {
-    std::int32_t a0 = 0;
-    for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
-      const std::uint32_t* tw =
-          expert_streams + (row_tile_base + tj) * static_cast<std::uint64_t>(W);
-      std::uint32_t q[4];
-      DecodeTileRowS8<Code>(tw, r, half_base, q);
-      const std::uint32_t* a = s_a[0] + tj * 4U;
-      a0 = Sdot4(q[0], a[0], a0);
-      a0 = Sdot4(q[1], a[1], a0);
-      a0 = Sdot4(q[2], a[2], a0);
-      a0 = Sdot4(q[3], a[3], a0);
-    }
-    acc[0] = a0;
-    return;
-  }
-  if (m == 2) {
-    std::int32_t a0 = 0;
-    std::int32_t a1 = 0;
-    for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
-      const std::uint32_t* tw =
-          expert_streams + (row_tile_base + tj) * static_cast<std::uint64_t>(W);
-      std::uint32_t q[4];
-      DecodeTileRowS8<Code>(tw, r, half_base, q);
-      const std::uint32_t aoff = tj * 4U;
-      const std::uint32_t* p0 = s_a[0] + aoff;
-      const std::uint32_t* p1 = s_a[1] + aoff;
-      a0 = Sdot4(q[0], p0[0], a0);
-      a1 = Sdot4(q[0], p1[0], a1);
-      a0 = Sdot4(q[1], p0[1], a0);
-      a1 = Sdot4(q[1], p1[1], a1);
-      a0 = Sdot4(q[2], p0[2], a0);
-      a1 = Sdot4(q[2], p1[2], a1);
-      a0 = Sdot4(q[3], p0[3], a0);
-      a1 = Sdot4(q[3], p1[3], a1);
-    }
-    acc[0] = a0;
-    acc[1] = a1;
-    return;
-  }
 #pragma unroll
   for (int i = 0; i < MaxGroup; ++i)
     acc[i] = 0;
-  for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
-    const std::uint32_t* tw =
-        expert_streams + (row_tile_base + tj) * static_cast<std::uint64_t>(W);
-    std::uint32_t q[4];
-    DecodeTileRowS8<Code>(tw, r, half_base, q);
-    const std::uint32_t aoff = tj * 4U;
-    for (int i = 0; i < m; ++i) {
-      const std::uint32_t* a = s_a[i] + aoff;
-      acc[i] = Sdot4(q[0], a[0], acc[i]);
-      acc[i] = Sdot4(q[1], a[1], acc[i]);
-      acc[i] = Sdot4(q[2], a[2], acc[i]);
-      acc[i] = Sdot4(q[3], a[3], acc[i]);
+  if (tj_start >= nt_k)
+    return;
+
+  const auto dot_group = [&](const std::uint32_t q[4], std::uint32_t tj) {
+    if (m == 1) {
+      const uint4 a0 = reinterpret_cast<const uint4*>(s_a[0])[tj];
+      acc[0] = Sdot4(q[0], a0.x, acc[0]);
+      acc[0] = Sdot4(q[1], a0.y, acc[0]);
+      acc[0] = Sdot4(q[2], a0.z, acc[0]);
+      acc[0] = Sdot4(q[3], a0.w, acc[0]);
+    } else if (m == 2) {
+      const uint4 a0 = reinterpret_cast<const uint4*>(s_a[0])[tj];
+      const uint4 a1 = reinterpret_cast<const uint4*>(s_a[1])[tj];
+      acc[0] = Sdot4(q[0], a0.x, acc[0]);
+      acc[1] = Sdot4(q[0], a1.x, acc[1]);
+      acc[0] = Sdot4(q[1], a0.y, acc[0]);
+      acc[1] = Sdot4(q[1], a1.y, acc[1]);
+      acc[0] = Sdot4(q[2], a0.z, acc[0]);
+      acc[1] = Sdot4(q[2], a1.z, acc[1]);
+      acc[0] = Sdot4(q[3], a0.w, acc[0]);
+      acc[1] = Sdot4(q[3], a1.w, acc[1]);
+    } else {
+      uint4 a0[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        a0[i] = reinterpret_cast<const uint4*>(s_a[i < m ? i : 0])[tj];
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        acc[i] = Sdot4(q[0], a0[i].x, acc[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        acc[i] = Sdot4(q[1], a0[i].y, acc[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        acc[i] = Sdot4(q[2], a0[i].z, acc[i]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        acc[i] = Sdot4(q[3], a0[i].w, acc[i]);
+      if constexpr (MaxGroup > 4) {
+        if (m > 4) {
+          uint4 a1[4];
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            a1[i] =
+                reinterpret_cast<const uint4*>(s_a[(4 + i) < m ? (4 + i) : 0])[tj];
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            acc[4 + i] = Sdot4(q[0], a1[i].x, acc[4 + i]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            acc[4 + i] = Sdot4(q[1], a1[i].y, acc[4 + i]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            acc[4 + i] = Sdot4(q[2], a1[i].z, acc[4 + i]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            acc[4 + i] = Sdot4(q[3], a1[i].w, acc[4 + i]);
+        }
+      }
     }
+  };
+
+  const std::uint64_t row_tile_base = static_cast<std::uint64_t>(ti) * nt_k;
+  const std::uint64_t stride_w = static_cast<std::uint64_t>(tj_stride) * W;
+  const std::uint32_t* tw =
+      expert_streams + (row_tile_base + tj_start) * static_cast<std::uint64_t>(W);
+  TileWords cur = LoadTileWordsStatic<Code>(tw, r);
+#pragma clang loop unroll(disable)
+  for (std::uint32_t tj = tj_start; tj < nt_k; tj += tj_stride) {
+    const std::uint32_t* tw_next =
+        (tj + tj_stride < nt_k) ? (tw + stride_w) : tw;
+    const TileWords nxt = LoadTileWordsStatic<Code>(tw_next, r);
+    __builtin_amdgcn_sched_barrier(0);
+    std::uint32_t q[4];
+    DecodeTileFromWordsStatic<Code>(cur, r, half_base, q);
+    dot_group(q, tj);
+    tw = tw_next;
+    cur = nxt;
   }
 }
 
@@ -1236,7 +1330,10 @@ __device__ __forceinline__ void DispatchAccumulateGrouped(
   }
 }
 
-// Grid: (half_n / 64, slots), Block: 256 threads (4 K-splits x 64 rows).
+// Grid: (half_n / 64, slots), Block: 256 threads:
+//   waves 0..3 (is_up=0): gate (2 K-splits x 64 rows)
+//   waves 4..7 (is_up=1): up   (2 K-splits x 64 rows)
+// All 8 waves unrotate up to 8 tokens x {gate, up} in parallel via half-wave Wht64!
 template <int MaxGroup, int MaxKWords>
 __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecodeGrouped64Kernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
@@ -1249,6 +1346,8 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecodeGrouped64Kernel(
     return;
   const std::uint32_t blk = blockIdx.x;
   const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
   const uint2 grp = groups[gidx];
   const std::uint32_t e = grp.x & 0xFFFFU;
   const int m = static_cast<int>(grp.x >> 16);
@@ -1260,90 +1359,98 @@ __global__ __launch_bounds__(256) void FitqMoeGateUpGeGluDecodeGrouped64Kernel(
 
   __shared__ union {
     std::uint32_t s_a[MaxGroup][MaxKWords];
-    struct {
-      std::int32_t s_acc_g[256];
-      std::int32_t s_acc_u[256];
-      float s_g[64];
-      float s_u[64];
-    } ep;
+    float y[2][MaxGroup][64];  // <= 4 KiB
   } sh;
+  __shared__ std::int32_t s_tok[MaxGroup];
+  __shared__ std::int32_t s_slot[MaxGroup];
+  __shared__ float s_sc[MaxGroup];
+  __shared__ float s_ct[MaxGroup];
 
-  int toks[MaxGroup];
-  int slts[MaxGroup];
+  const FitqExpertDesc d = st.descs[e];
+  if (tid < m) {
+    const std::int32_t tok = rows_token[start + tid];
+    s_tok[tid] = tok;
+    s_slot[tid] = rows_slot[start + tid];
+    s_sc[tid] = act_scale[tok] * d.unit;
+    s_ct[tid] = d.c_shift * static_cast<float>(act_sum[tok]);
+  }
+  __syncthreads();
+
   for (int i = 0; i < m; ++i) {
-    toks[i] = rows_token[start + i];
-    slts[i] = rows_slot[start + i];
     const auto* a_src = reinterpret_cast<const std::uint32_t*>(
-        act_i8 + static_cast<std::size_t>(toks[i]) * st.K);
+        act_i8 + static_cast<std::size_t>(s_tok[i]) * st.K);
     for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < k_words; j += 256U)
       sh.s_a[i][j] = a_src[j];
   }
   __syncthreads();
 
-  const FitqExpertDesc d = st.descs[e];
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int is_up = tid >> 7;
+  const int ks = (tid >> 6) & 1;
   const int row_local = tid & 63;
-  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 6);
-  const std::uint32_t ti_g = blk * 4U + static_cast<std::uint32_t>(row_local >> 4);
-  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
+  const std::uint32_t ti =
+      (is_up ? (half_n >> 4) : 0U) + blk * 4U + static_cast<std::uint32_t>(row_local >> 4);
   const int r_in_tile = row_local & 15;
   const int half_base = tid & 16;
 
-  std::int32_t acc_g[MaxGroup], acc_u[MaxGroup];
+  std::int32_t acc[MaxGroup];
   DispatchAccumulateGrouped<MaxGroup, MaxKWords>(
-      d.code, e_streams, sh.s_a, m, ti_g, r_in_tile, half_base, nt_k, ks, 4U,
-      acc_g);
-  DispatchAccumulateGrouped<MaxGroup, MaxKWords>(
-      d.code, e_streams, sh.s_a, m, ti_u, r_in_tile, half_base, nt_k, ks, 4U,
-      acc_u);
+      d.code, e_streams, sh.s_a, m, ti, r_in_tile, half_base, nt_k,
+      static_cast<std::uint32_t>(ks), 2U, acc);
   __syncthreads();
 
-  const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-  const std::uint32_t* os_e =
-      st.out_signs != nullptr
-          ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
-          : nullptr;
-  const float sr_g = (tid < 64) ? __half2float(sr_e[blk * 64U + tid]) : 0.0F;
-  const float sr_u =
-      (tid < 64) ? __half2float(sr_e[half_n + blk * 64U + tid]) : 0.0F;
+  if (ks == 1) {
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m)
+        sh.y[is_up][i][row_local] = __int_as_float(acc[i]);
+    }
+  }
+  __syncthreads();
 
-  for (int i = 0; i < m; ++i) {
-    sh.ep.s_acc_g[tid] = acc_g[i];
-    sh.ep.s_acc_u[tid] = acc_u[i];
-    __syncthreads();
-    if (tid < 64) {
-      const float sc = act_scale[toks[i]] * d.unit;
-      const float c_term = d.c_shift * static_cast<float>(act_sum[toks[i]]);
-      const float tot_g = static_cast<float>(
-          sh.ep.s_acc_g[tid] + sh.ep.s_acc_g[tid + 64] +
-          sh.ep.s_acc_g[tid + 128] + sh.ep.s_acc_g[tid + 192]);
-      const float tot_u = static_cast<float>(
-          sh.ep.s_acc_u[tid] + sh.ep.s_acc_u[tid + 64] +
-          sh.ep.s_acc_u[tid + 128] + sh.ep.s_acc_u[tid + 192]);
-      sh.ep.s_g[tid] = (tot_g - c_term) * sc * sr_g;
-      sh.ep.s_u[tid] = (tot_u - c_term) * sc * sr_u;
+  if (ks == 0) {
+    const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
+    const float sr_v = __half2float(
+        sr_e[(is_up ? half_n : 0U) + blk * 64U + static_cast<std::uint32_t>(row_local)]);
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m) {
+        const float tot = static_cast<float>(
+            acc[i] + __float_as_int(sh.y[is_up][i][row_local]));
+        sh.y[is_up][i][row_local] = (tot - s_ct[i]) * s_sc[i] * sr_v;
+      }
     }
-    __syncthreads();
-    if (tid < 32) {
-      const int half_id = tid >> 4;
-      const int sub_lane = tid & 15;
-      float* buf = (half_id == 0) ? sh.ep.s_g : sh.ep.s_u;
-      const std::uint32_t row_base =
-          (half_id == 0) ? (blk * 64U) : (half_n + blk * 64U);
-      UnrotateOut64HalfWave(buf, os_e, row_base, st.rot_out, sub_lane);
-    }
-    __syncthreads();
-    if (tid < 64) {
-      const std::size_t idx =
-          static_cast<std::size_t>(slts[i]) * half_n + blk * 64U + tid;
-      out_gate[idx] = GeluTanhMul(sh.ep.s_g[tid], sh.ep.s_u[tid]);
-    }
-    if (i + 1 < m)
-      __syncthreads();
+  }
+  __syncthreads();
+
+  if (wave < m) {
+    const std::uint32_t* os_e =
+        st.out_signs != nullptr
+            ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
+            : nullptr;
+    const int half_id = lane >> 4;
+    const int sub_lane = lane & 15;
+    float* buf = (half_id == 0) ? sh.y[0][wave] : sh.y[1][wave];
+    const std::uint32_t row_base =
+        (half_id == 0) ? (blk * 64U) : (half_n + blk * 64U);
+    UnrotateOut64HalfWave(buf, os_e, row_base, st.rot_out, sub_lane);
+  }
+  __syncthreads();
+
+  const int total_out = m * 64;
+  for (int idx = tid; idx < total_out; idx += 256) {
+    const int dmi = idx >> 6;
+    const int r = idx & 63;
+    const std::size_t out_idx =
+        static_cast<std::size_t>(s_slot[dmi]) * half_n + blk * 64U +
+        static_cast<std::uint32_t>(r);
+    out_gate[out_idx] = GeluTanhMul(sh.y[0][dmi][r], sh.y[1][dmi][r]);
   }
 }
 
-// Grid: (half_n / 128, slots), Block: 512 threads (4 K-splits x 128 rows).
+// Grid: (half_n / 128, slots), Block: 512 threads:
+//   waves 0..7  (is_up=0): gate (2 K-splits x 128 rows)
+//   waves 8..15 (is_up=1): up   (2 K-splits x 128 rows)
 template <int MaxGroup, int MaxKWords>
 __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecodeGrouped128Kernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
@@ -1356,6 +1463,8 @@ __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecodeGrouped128Kernel(
     return;
   const std::uint32_t blk = blockIdx.x;
   const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
   const uint2 grp = groups[gidx];
   const std::uint32_t e = grp.x & 0xFFFFU;
   const int m = static_cast<int>(grp.x >> 16);
@@ -1367,88 +1476,94 @@ __global__ __launch_bounds__(512) void FitqMoeGateUpGeGluDecodeGrouped128Kernel(
 
   __shared__ union {
     std::uint32_t s_a[MaxGroup][MaxKWords];
-    struct {
-      std::int32_t s_acc_g[512];
-      std::int32_t s_acc_u[512];
-      float s_g[128];
-      float s_u[128];
-    } ep;
+    float y[2][MaxGroup][128];  // <= 8 KiB
   } sh;
+  __shared__ std::int32_t s_tok[MaxGroup];
+  __shared__ std::int32_t s_slot[MaxGroup];
+  __shared__ float s_sc[MaxGroup];
+  __shared__ float s_ct[MaxGroup];
 
-  int toks[MaxGroup];
-  int slts[MaxGroup];
+  const FitqExpertDesc d = st.descs[e];
+  if (tid < m) {
+    const std::int32_t tok = rows_token[start + tid];
+    s_tok[tid] = tok;
+    s_slot[tid] = rows_slot[start + tid];
+    s_sc[tid] = act_scale[tok] * d.unit;
+    s_ct[tid] = d.c_shift * static_cast<float>(act_sum[tok]);
+  }
+  __syncthreads();
+
   for (int i = 0; i < m; ++i) {
-    toks[i] = rows_token[start + i];
-    slts[i] = rows_slot[start + i];
     const auto* a_src = reinterpret_cast<const std::uint32_t*>(
-        act_i8 + static_cast<std::size_t>(toks[i]) * st.K);
+        act_i8 + static_cast<std::size_t>(s_tok[i]) * st.K);
     for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < k_words; j += 512U)
       sh.s_a[i][j] = a_src[j];
   }
   __syncthreads();
 
-  const FitqExpertDesc d = st.descs[e];
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
+  const int is_up = tid >> 8;
+  const int ks = (tid >> 7) & 1;
   const int row_local = tid & 127;
-  const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 7);
-  const std::uint32_t ti_g = blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
-  const std::uint32_t ti_u = (half_n >> 4) + ti_g;
+  const std::uint32_t ti =
+      (is_up ? (half_n >> 4) : 0U) + blk * 8U + static_cast<std::uint32_t>(row_local >> 4);
   const int r_in_tile = row_local & 15;
   const int half_base = tid & 16;
 
-  std::int32_t acc_g[MaxGroup], acc_u[MaxGroup];
+  std::int32_t acc[MaxGroup];
   DispatchAccumulateGrouped<MaxGroup, MaxKWords>(
-      d.code, e_streams, sh.s_a, m, ti_g, r_in_tile, half_base, nt_k, ks, 4U,
-      acc_g);
-  DispatchAccumulateGrouped<MaxGroup, MaxKWords>(
-      d.code, e_streams, sh.s_a, m, ti_u, r_in_tile, half_base, nt_k, ks, 4U,
-      acc_u);
+      d.code, e_streams, sh.s_a, m, ti, r_in_tile, half_base, nt_k,
+      static_cast<std::uint32_t>(ks), 2U, acc);
   __syncthreads();
 
-  const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-  const std::uint32_t* os_e =
-      st.out_signs != nullptr
-          ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
-          : nullptr;
-  const float sr_g = (tid < 128) ? __half2float(sr_e[blk * 128U + tid]) : 0.0F;
-  const float sr_u =
-      (tid < 128) ? __half2float(sr_e[half_n + blk * 128U + tid]) : 0.0F;
+  if (ks == 1) {
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m)
+        sh.y[is_up][i][row_local] = __int_as_float(acc[i]);
+    }
+  }
+  __syncthreads();
 
-  for (int i = 0; i < m; ++i) {
-    sh.ep.s_acc_g[tid] = acc_g[i];
-    sh.ep.s_acc_u[tid] = acc_u[i];
-    __syncthreads();
-    if (tid < 128) {
-      const float sc = act_scale[toks[i]] * d.unit;
-      const float c_term = d.c_shift * static_cast<float>(act_sum[toks[i]]);
-      const float tot_g = static_cast<float>(
-          sh.ep.s_acc_g[tid] + sh.ep.s_acc_g[tid + 128] +
-          sh.ep.s_acc_g[tid + 256] + sh.ep.s_acc_g[tid + 384]);
-      const float tot_u = static_cast<float>(
-          sh.ep.s_acc_u[tid] + sh.ep.s_acc_u[tid + 128] +
-          sh.ep.s_acc_u[tid + 256] + sh.ep.s_acc_u[tid + 384]);
-      sh.ep.s_g[tid] = (tot_g - c_term) * sc * sr_g;
-      sh.ep.s_u[tid] = (tot_u - c_term) * sc * sr_u;
+  if (ks == 0) {
+    const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
+    const float sr_v = __half2float(
+        sr_e[(is_up ? half_n : 0U) + blk * 128U + static_cast<std::uint32_t>(row_local)]);
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m) {
+        const float tot = static_cast<float>(
+            acc[i] + __float_as_int(sh.y[is_up][i][row_local]));
+        sh.y[is_up][i][row_local] = (tot - s_ct[i]) * s_sc[i] * sr_v;
+      }
     }
-    __syncthreads();
-    if (tid < 32) {
-      UnrotateOut128Wave(sh.ep.s_g, os_e, blk * 128U, st.rot_out, tid);
-    } else if (tid < 64) {
-      UnrotateOut128Wave(sh.ep.s_u, os_e, half_n + blk * 128U, st.rot_out,
-                         tid - 32);
-    }
-    __syncthreads();
-    if (tid < 128) {
-      const std::size_t idx =
-          static_cast<std::size_t>(slts[i]) * half_n + blk * 128U + tid;
-      out_gate[idx] = GeluTanhMul(sh.ep.s_g[tid], sh.ep.s_u[tid]);
-    }
-    if (i + 1 < m)
-      __syncthreads();
+  }
+  __syncthreads();
+
+  const int tok_w = wave & 7;
+  if (tok_w < m) {
+    const std::uint32_t* os_e =
+        st.out_signs != nullptr
+            ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
+            : nullptr;
+    UnrotateOut128Wave(sh.y[is_up][tok_w], os_e,
+                       (is_up ? half_n : 0U) + blk * 128U, st.rot_out, lane);
+  }
+  __syncthreads();
+
+  const int total_out = m * 128;
+  for (int idx = tid; idx < total_out; idx += 512) {
+    const int dmi = idx >> 7;
+    const int r = idx & 127;
+    const std::size_t out_idx =
+        static_cast<std::size_t>(s_slot[dmi]) * half_n + blk * 128U +
+        static_cast<std::uint32_t>(r);
+    out_gate[out_idx] = GeluTanhMul(sh.y[0][dmi][r], sh.y[1][dmi][r]);
   }
 }
 
 // Grid: (N / 128, slots), Block: 256 threads (2 K-splits x 128 rows).
+// Parallel multi-token epilogue unrotates all m<=8 tokens across all 8 waves.
 template <int MaxGroup, int MaxKWords>
 __global__ __launch_bounds__(256) void FitqMoeDownDecodeGroupedKernel(
     FitqExpertStack st, const std::int8_t* __restrict__ act_i8,
@@ -1460,6 +1575,8 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeGroupedKernel(
     return;
   const std::uint32_t blk = blockIdx.x;
   const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
   const uint2 grp = groups[gidx];
   const std::uint32_t e = grp.x & 0xFFFFU;
   const int m = static_cast<int>(grp.x >> 16);
@@ -1470,23 +1587,29 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeGroupedKernel(
 
   __shared__ union {
     std::uint32_t s_a[MaxGroup][MaxKWords];
-    struct {
-      std::int32_t s_acc[256];
-      float s_y[128];
-    } ep;
+    float y[MaxGroup][128];  // <= 4 KiB
   } sh;
+  __shared__ std::int32_t s_slot[MaxGroup];
+  __shared__ float s_sc[MaxGroup];
+  __shared__ float s_ct[MaxGroup];
 
-  int slts[MaxGroup];
+  const FitqExpertDesc d = st.descs[e];
+  if (tid < m) {
+    const std::int32_t slt = rows_slot[start + tid];
+    s_slot[tid] = slt;
+    s_sc[tid] = act_scale[slt] * d.unit;
+    s_ct[tid] = d.c_shift * static_cast<float>(act_sum[slt]);
+  }
+  __syncthreads();
+
   for (int i = 0; i < m; ++i) {
-    slts[i] = rows_slot[start + i];
     const auto* a_src = reinterpret_cast<const std::uint32_t*>(
-        act_i8 + static_cast<std::size_t>(slts[i]) * st.K);
+        act_i8 + static_cast<std::size_t>(s_slot[i]) * st.K);
     for (std::uint32_t j = static_cast<std::uint32_t>(tid); j < k_words; j += 256U)
       sh.s_a[i][j] = a_src[j];
   }
   __syncthreads();
 
-  const FitqExpertDesc d = st.descs[e];
   const std::uint32_t* e_streams = st.streams + d.stream_word_offset;
   const int row_local = tid & 127;
   const std::uint32_t ks = static_cast<std::uint32_t>(tid >> 7);
@@ -1500,244 +1623,51 @@ __global__ __launch_bounds__(256) void FitqMoeDownDecodeGroupedKernel(
       acc);
   __syncthreads();
 
-  const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
-  const std::uint32_t* os_e =
-      st.out_signs != nullptr
-          ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
-          : nullptr;
-  const float sr_v = (tid < 128) ? __half2float(sr_e[blk * 128U + tid]) : 0.0F;
+  if (ks == 1U) {
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m)
+        sh.y[i][row_local] = __int_as_float(acc[i]);
+    }
+  }
+  __syncthreads();
 
-  for (int i = 0; i < m; ++i) {
-    sh.ep.s_acc[tid] = acc[i];
-    __syncthreads();
-    if (tid < 128) {
-      const float sc = act_scale[slts[i]] * d.unit;
-      const float c_term = d.c_shift * static_cast<float>(act_sum[slts[i]]);
-      const float tot =
-          static_cast<float>(sh.ep.s_acc[tid] + sh.ep.s_acc[tid + 128]);
-      sh.ep.s_y[tid] = (tot - c_term) * sc * sr_v;
+  if (ks == 0U) {
+    const __half* sr_e = st.s_row + static_cast<std::size_t>(e) * st.N;
+    const float sr_v =
+        __half2float(sr_e[blk * 128U + static_cast<std::uint32_t>(row_local)]);
+#pragma unroll
+    for (int i = 0; i < MaxGroup; ++i) {
+      if (i < m) {
+        const float tot =
+            static_cast<float>(acc[i] + __float_as_int(sh.y[i][row_local]));
+        sh.y[i][row_local] = (tot - s_ct[i]) * s_sc[i] * sr_v;
+      }
     }
-    __syncthreads();
-    if (tid < 32) {
-      UnrotateOut128Wave(sh.ep.s_y, os_e, blk * 128U, st.rot_out, tid);
-    }
-    __syncthreads();
-    if (tid < 128) {
-      out[static_cast<std::size_t>(slts[i]) * st.N + blk * 128U + tid] =
-          sh.ep.s_y[tid];
-    }
-    if (i + 1 < m)
-      __syncthreads();
+  }
+  __syncthreads();
+
+  if (wave < m) {
+    const std::uint32_t* os_e =
+        st.out_signs != nullptr
+            ? st.out_signs + static_cast<std::size_t>(e) * ((st.N + 31U) >> 5)
+            : nullptr;
+    UnrotateOut128Wave(sh.y[wave], os_e, blk * 128U, st.rot_out, lane);
+  }
+  __syncthreads();
+
+  const int total_out = m * 128;
+  for (int idx = tid; idx < total_out; idx += 256) {
+    const int dmi = idx >> 7;
+    const int r = idx & 127;
+    out[static_cast<std::size_t>(s_slot[dmi]) * st.N + blk * 128U +
+        static_cast<std::uint32_t>(r)] = sh.y[dmi][r];
   }
 }
 
 // ---- Prefill RDNA3 WMMA_I32_16x16x16_IU8 accumulators (BN = 64, BK = 16) ----
 
 constexpr std::uint32_t kPrefillBkTiles = 16U;
-
-struct TileWords {
-  std::uint32_t w0;
-  std::uint32_t w1;
-  std::uint32_t w2;
-};
-
-template <int Code>
-__device__ __forceinline__ TileWords LoadTileWordsStatic(
-    const std::uint32_t* __restrict__ w, int r) {
-  TileWords t{0U, 0U, 0U};
-  if constexpr (Code == 4) {
-    t.w0 = w[r];
-    t.w1 = w[16 + r];
-  } else if constexpr (Code == 3) {
-    t.w0 = (r < 12) ? w[r] : 0U;
-    t.w1 = w[12 + r];
-  } else if constexpr (Code == 2) {
-    t.w0 = w[r];
-    t.w1 = (r < 8) ? w[16 + r] : 0U;
-  } else if constexpr (Code == 5) {
-    t.w0 = w[r];
-    t.w1 = w[16 + r];
-    t.w2 = (r < 8) ? w[32 + r] : 0U;
-  } else if constexpr (Code == 0) {
-    t.w0 = w[r];
-  } else if constexpr (Code == 1) {
-    t.w0 = w[r];
-    t.w1 = (r < 4) ? w[16 + r] : 0U;
-  } else {
-    t.w0 = w[r];
-    const uint2 fw = reinterpret_cast<const uint2*>(w + 16)[r];
-    t.w1 = fw.x;
-    t.w2 = fw.y;
-  }
-  return t;
-}
-
-template <int Code>
-__device__ __forceinline__ void DecodeTileFromWordsStatic(
-    const TileWords& t, int r, int half_base, std::uint32_t q_out[4]) {
-  if constexpr (Code == 4) {
-    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
-    const std::uint32_t xs[4] = {
-        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
-        (wm1 << 24) | (t.w0 >> 8), t.w0};
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const std::uint32_t cv = DevCoarseQ3(xs[s], s);
-      const std::uint32_t fv = (t.w1 >> (2 * s)) & 0x03030303U;
-      q_out[s] = cv + (fv << 2);
-    }
-  } else if constexpr (Code == 3) {
-    const int g = r >> 2;
-    const int m = r & 3;
-    const int base = 3 * g;
-    const int ia = (m == 0) ? ((base == 0) ? 11 : (base - 1)) : base;
-    const int ib = (m == 0) ? base : (base + 1);
-    const int ic = base + 2;
-    const std::uint32_t a = ShflTile(t.w0, ia, half_base);
-    const std::uint32_t b = ShflTile(t.w0, ib, half_base);
-    const std::uint32_t c = ShflTile(t.w0, ic, half_base);
-    std::uint32_t xs[4];
-    if (m == 0) {
-      xs[0] = ((a & 0x3FFFFU) << 6) | (b >> 26);
-      xs[1] = ((a & 0xFFFU) << 12) | (b >> 20);
-      xs[2] = ((a & 0x3FU) << 18) | (b >> 14);
-      xs[3] = b >> 8;
-    } else if (m == 1) {
-      xs[0] = (a >> 2) & 0xFFFFFFU;
-      xs[1] = ((a & 0xFFFFFU) << 4) | (b >> 28);
-      xs[2] = ((a & 0x3FFFU) << 10) | (b >> 22);
-      xs[3] = ((a & 0xFFU) << 16) | (b >> 16);
-    } else if (m == 2) {
-      xs[0] = ((a & 0x3U) << 22) | (b >> 10);
-      xs[1] = (b >> 4) & 0xFFFFFFU;
-      xs[2] = ((b & 0x3FFFFFU) << 2) | (c >> 30);
-      xs[3] = ((b & 0xFFFFU) << 8) | (c >> 24);
-    } else {
-      xs[0] = ((b & 0x3FFU) << 14) | (c >> 18);
-      xs[1] = ((b & 0xFU) << 20) | (c >> 12);
-      xs[2] = (c >> 6) & 0xFFFFFFU;
-      xs[3] = c & 0xFFFFFFU;
-    }
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const std::uint32_t cv = DevCoarseQ2(xs[s], s);
-      const std::uint32_t fv = (t.w1 >> (2 * s)) & 0x03030303U;
-      q_out[s] = cv + (fv << 2);
-    }
-  } else if constexpr (Code == 2) {
-    const int g = r >> 1;
-    const bool odd = (r & 1) != 0;
-    const int ia = odd ? (3 * g) : ((g == 0) ? 23 : (3 * g - 1));
-    const int ib = odd ? (3 * g + 1) : (3 * g);
-    const int ic = odd ? (3 * g + 2) : (3 * g + 1);
-    const std::uint32_t a = Fetch24(t.w0, t.w1, ia, half_base);
-    const std::uint32_t b = Fetch24(t.w0, t.w1, ib, half_base);
-    const std::uint32_t c = Fetch24(t.w0, t.w1, ic, half_base);
-    std::uint32_t xs[4];
-    if (!odd) {
-      xs[0] = (a << 12) | (b >> 20);
-      xs[1] = (a << 24) | (b >> 8);
-      xs[2] = (b << 4) | (c >> 28);
-      xs[3] = (b << 16) | (c >> 16);
-    } else {
-      xs[0] = (a << 28) | (b >> 4);
-      xs[1] = (b << 8) | (c >> 24);
-      xs[2] = (b << 20) | (c >> 12);
-      xs[3] = c;
-    }
-#pragma unroll
-    for (int s = 0; s < 4; ++s)
-      q_out[s] = DevSyav(xs[s], s) ^ 0x80808080U;
-  } else if constexpr (Code == 5) {
-    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
-    const std::uint32_t xs[4] = {
-        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
-        (wm1 << 24) | (t.w0 >> 8), t.w0};
-    const int g = r >> 1;
-    const std::uint32_t u0 = Fetch24(t.w1, t.w2, 3 * g + 0, half_base);
-    const std::uint32_t u1 = Fetch24(t.w1, t.w2, 3 * g + 1, half_base);
-    const std::uint32_t u2 = Fetch24(t.w1, t.w2, 3 * g + 2, half_base);
-    std::uint32_t fvs[4];
-    if ((r & 1) == 0) {
-      fvs[0] = u0 & 0x07070707U;
-      fvs[1] = (u0 >> 3) & 0x07070707U;
-      fvs[2] = u1 & 0x07070707U;
-      fvs[3] = (u1 >> 3) & 0x07070707U;
-    } else {
-      fvs[0] = u2 & 0x07070707U;
-      fvs[1] = (u2 >> 3) & 0x07070707U;
-      fvs[2] = ((u0 >> 6) & 0x03030303U) | ((u1 >> 4) & 0x04040404U);
-      fvs[3] = ((u1 >> 7) & 0x01010101U) | ((u2 >> 5) & 0x06060606U);
-    }
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const std::uint32_t cv = DevCoarseQ3(xs[s], s);
-      q_out[s] = ((cv << 2) + 7U * fvs[s]) ^ 0x80808080U;
-    }
-  } else if constexpr (Code == 0) {
-    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
-    q_out[0] = DevSyav((wm1 << 8) | (t.w0 >> 24), 0) ^ 0x80808080U;
-    q_out[1] = DevSyav((wm1 << 16) | (t.w0 >> 16), 1) ^ 0x80808080U;
-    q_out[2] = DevSyav((wm1 << 24) | (t.w0 >> 8), 2) ^ 0x80808080U;
-    q_out[3] = DevSyav(t.w0, 3) ^ 0x80808080U;
-  } else if constexpr (Code == 1) {
-    const int t0 = r * 4;
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      int s0 = (t0 + s + 1) * 10 - 32;
-      if (s0 < 0)
-        s0 += 640;
-      const int j = s0 >> 5;
-      const int off = s0 & 31;
-      const int j1 = (j + 1 == 20) ? 0 : (j + 1);
-      const std::uint32_t hi = Fetch20(t.w0, t.w1, j, half_base);
-      const std::uint32_t lo = Fetch20(t.w0, t.w1, j1, half_base);
-      const std::uint32_t x =
-          (off == 0) ? hi : ((hi << off) | (lo >> (32 - off)));
-      q_out[s] = DevSyav(x, s) ^ 0x80808080U;
-    }
-  } else {
-    const std::uint32_t wm1 = ShflTile(t.w0, (r + 15) & 15, half_base);
-    const std::uint32_t xs[4] = {
-        (wm1 << 8) | (t.w0 >> 24), (wm1 << 16) | (t.w0 >> 16),
-        (wm1 << 24) | (t.w0 >> 8), t.w0};
-    const std::uint32_t fvs[4] = {
-        t.w1 & 0x0F0F0F0FU, (t.w1 >> 4) & 0x0F0F0F0FU,
-        t.w2 & 0x0F0F0F0FU, (t.w2 >> 4) & 0x0F0F0F0FU};
-#pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const std::uint32_t cv = DevCoarseQ3(xs[s], s);
-      q_out[s] = ((cv << 2) + 3U * fvs[s]) ^ 0x80808080U;
-    }
-  }
-}
-
-__device__ __forceinline__ TileWords LoadTileWordsDynamic(
-    std::uint8_t code, const std::uint32_t* __restrict__ w, int r) {
-  switch (code) {
-    case 4: return LoadTileWordsStatic<4>(w, r);
-    case 5: return LoadTileWordsStatic<5>(w, r);
-    case 3: return LoadTileWordsStatic<3>(w, r);
-    case 6: return LoadTileWordsStatic<6>(w, r);
-    case 2: return LoadTileWordsStatic<2>(w, r);
-    case 1: return LoadTileWordsStatic<1>(w, r);
-    default: return LoadTileWordsStatic<0>(w, r);
-  }
-}
-
-__device__ __forceinline__ void DecodeTileFromWordsDynamic(
-    std::uint8_t code, const TileWords& t, int r, int half_base,
-    std::uint32_t q_out[4]) {
-  switch (code) {
-    case 4: DecodeTileFromWordsStatic<4>(t, r, half_base, q_out); break;
-    case 5: DecodeTileFromWordsStatic<5>(t, r, half_base, q_out); break;
-    case 3: DecodeTileFromWordsStatic<3>(t, r, half_base, q_out); break;
-    case 6: DecodeTileFromWordsStatic<6>(t, r, half_base, q_out); break;
-    case 2: DecodeTileFromWordsStatic<2>(t, r, half_base, q_out); break;
-    case 1: DecodeTileFromWordsStatic<1>(t, r, half_base, q_out); break;
-    default: DecodeTileFromWordsStatic<0>(t, r, half_base, q_out); break;
-  }
-}
 
 template <int Code, int StaticW>
 __device__ __forceinline__ void WmmaChunkTemplated(
