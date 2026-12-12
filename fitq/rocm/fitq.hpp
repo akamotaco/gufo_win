@@ -164,9 +164,11 @@ bool FitqHouseholderRowsF32(float* y, std::uint32_t rows, std::uint32_t H,
 // ---- Dense 2D FITQ projections (Gemma 4 31B, per-256-block A8) ----
 
 /// Resident device view of one FITQ dense 2D projection (`packed` or `plain8`).
+/// For `plain8`, `plain8_s8` holds GPU-repacked block-tiled signed int8
+/// (`[N/128][K/16][128_rows][16_cols]`), produced by `FitqRepackPlain8Tiles16x16`.
 struct FitqDenseMatrix {
   const std::uint32_t* streams{nullptr};    // packed tile streams (null if plain8)
-  const std::int8_t* plain8_s8{nullptr};    // [N][K] pre-XOR'd int8 (null if packed)
+  const std::int8_t* plain8_s8{nullptr};    // block-tiled int8 (null if packed)
   const __half* s_row{nullptr};             // [N] FP16 row scales
   const std::uint32_t* sign_in{nullptr};    // [K/32] bit-packed input signs (null if rot_in==1)
   const std::uint32_t* out_signs{nullptr};  // [N/32] bit-packed output signs (null if rot_out==1)
@@ -233,5 +235,13 @@ bool FitqAddLowRank(const float* x_f32, const __half* x_half, bool use_half,
 /// In-place XOR 0x80 on `nbytes` device bytes (converts raw FITQ `plain8`
 /// uint8 payload uploaded via async DMA into signed int8 in-place on GPU).
 bool FitqXorBytes80(void* data, std::size_t nbytes, hipStream_t stream);
+
+/// Repacks raw row-major `plain8` uint8 `[N][K]` into signed int8 block-tiled
+/// `[N/128][K/16][128_rows][16_cols]` (`val ^ 0x80`) on GPU (`N % 128 == 0`,
+/// `K % 256 == 0`). Eliminates power-of-2 stride L1D/DRAM aliasing and streams
+/// 32 KiB sequentially per 256-col block in decode & 4 KiB/pair in prefill.
+bool FitqRepackPlain8Tiles16x16(const void* src_u8, void* dst_s8_tiled,
+                                std::uint32_t N, std::uint32_t K,
+                                hipStream_t stream);
 
 }  // namespace gufo::ext::gemma4_fitq::rocm

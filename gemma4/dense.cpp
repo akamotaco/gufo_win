@@ -145,6 +145,8 @@ std::size_t MatrixPayloadBytes(const FitqRecord& rec) {
 
 struct Plain8Fixup {
   void* dst{nullptr};
+  std::uint32_t N{0};
+  std::uint32_t K{0};
   std::size_t nbytes{0};
 };
 
@@ -192,7 +194,7 @@ bool UploadMatrixIntoSlab(
     void* dst = slab_dev + slab_off;
     if (!stager.Copy(0, rec->u8.offset, nbytes, dst, error))
       return false;
-    plain8_fixups.push_back({dst, nbytes});
+    plain8_fixups.push_back({dst, N, K, nbytes});
     m.plain8_s8 = static_cast<const std::int8_t*>(dst);
     slab_off += AlignUp(nbytes);
   }
@@ -455,16 +457,34 @@ std::shared_ptr<FitqGemma4Dense> FitqGemma4Dense::Create(
   if (!stager->Finish(error))
     return nullptr;
 
-  // Convert raw plain8 uint8 payloads to signed int8 in-place on GPU (~1 ms).
-  for (const Plain8Fixup& fx : plain8_fixups) {
-    if (!rocm::FitqXorBytes80(fx.dst, fx.nbytes, nullptr)) {
-      Fail(error, "FitqXorBytes80 failed for plain8 dense tensor");
+  // Repack raw row-major plain8 uint8 payloads to signed int8 16x16 tiles on
+  // GPU (~35 ms total for 48 tensors, zero extra resident VRAM).
+  if (!plain8_fixups.empty()) {
+    std::size_t max_p8_bytes = 0;
+    for (const Plain8Fixup& fx : plain8_fixups)
+      max_p8_bytes = std::max(max_p8_bytes, fx.nbytes);
+    void* tmp_p8 = nullptr;
+    if (hip::AllocateDevice(&tmp_p8, max_p8_bytes) != hipSuccess) {
+      Fail(error, "temp device allocation failed for plain8 16x16 tile repack");
       return nullptr;
     }
-  }
-  if (!plain8_fixups.empty() && hipDeviceSynchronize() != hipSuccess) {
-    Fail(error, "hipDeviceSynchronize failed after plain8 XOR fixup");
-    return nullptr;
+    bool ok = true;
+    for (const Plain8Fixup& fx : plain8_fixups) {
+      if (!rocm::FitqRepackPlain8Tiles16x16(fx.dst, tmp_p8, fx.N, fx.K,
+                                            nullptr) ||
+          hipMemcpyAsync(fx.dst, tmp_p8, fx.nbytes, hipMemcpyDeviceToDevice,
+                         nullptr) != hipSuccess) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && hipDeviceSynchronize() != hipSuccess)
+      ok = false;
+    (void)hipFree(tmp_p8);
+    if (!ok) {
+      Fail(error, "FitqRepackPlain8Tiles16x16 failed for plain8 dense tensor");
+      return nullptr;
+    }
   }
 
   // 4. Upload optional abliteration data (G4LR low-rank and/or G4AB vectors).

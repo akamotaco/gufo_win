@@ -291,12 +291,18 @@ int RunDenseFitqTests() {
       mat.unit = 1.0F;
       mat.c_shift = 0.0F;
       p8_u8.resize(static_cast<std::size_t>(N) * K);
-      p8_s8.resize(p8_u8.size());
-      for (std::size_t i = 0; i < p8_u8.size(); ++i) {
+      for (std::size_t i = 0; i < p8_u8.size(); ++i)
         p8_u8[i] = static_cast<std::uint8_t>(RngNext(rng) & 0xFFU);
-        p8_s8[i] = static_cast<std::int8_t>(p8_u8[i] ^ 0x80U);
+      std::uint8_t* d_u8 = DeviceUpload(p8_u8);
+      std::int8_t* d_tiled = nullptr;
+      (void)hipMalloc(&d_tiled, p8_u8.size());
+      if (!rocm::FitqRepackPlain8Tiles16x16(d_u8, d_tiled, N, K, nullptr) ||
+          hipDeviceSynchronize() != hipSuccess) {
+        std::fprintf(stderr, "FAIL FitqRepackPlain8Tiles16x16 %s\n", cs.name);
+        return 1;
       }
-      mat.plain8_s8 = DeviceUpload(p8_s8);
+      (void)hipFree(d_u8);
+      mat.plain8_s8 = d_tiled;
     } else {
       ci = CodeInfo(static_cast<FitqCode>(cs.code));
       mat.is_plain8 = 0U;
