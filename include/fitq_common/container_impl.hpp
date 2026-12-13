@@ -747,6 +747,73 @@ std::unique_ptr<BasicFitqFile<Tag>> BasicFitqFile<Tag>::Open(
                 break;
               }
             }
+          } else if (mkey == "drafter") {
+            if (!s.Expect('{')) {
+              detail::SetError(error, s.err);
+              return nullptr;
+            }
+            s.SkipWs();
+            if (s.p < s.end && *s.p == '}') {
+              ++s.p;
+            } else {
+              std::string dkey;
+              for (;;) {
+                if (!s.ReadString(&dkey) || !s.Expect(':')) {
+                  detail::SetError(error, s.err);
+                  return nullptr;
+                }
+                if (dkey == "source") {
+                  if (!s.Expect('{')) {
+                    detail::SetError(error, s.err);
+                    return nullptr;
+                  }
+                  s.SkipWs();
+                  if (s.p < s.end && *s.p == '}') {
+                    ++s.p;
+                  } else {
+                    std::string skey;
+                    for (;;) {
+                      if (!s.ReadString(&skey) || !s.Expect(':')) {
+                        detail::SetError(error, s.err);
+                        return nullptr;
+                      }
+                      if (skey == "config" && model_config_raw.empty()) {
+                        if (!s.CaptureRawValue(&model_config_raw)) {
+                          detail::SetError(error, s.err);
+                          return nullptr;
+                        }
+                      } else if (!s.SkipValue()) {
+                        detail::SetError(error, s.err);
+                        return nullptr;
+                      }
+                      s.SkipWs();
+                      if (s.p < s.end && *s.p == ',') {
+                        ++s.p;
+                        continue;
+                      }
+                      if (!s.Expect('}')) {
+                        detail::SetError(error, s.err);
+                        return nullptr;
+                      }
+                      break;
+                    }
+                  }
+                } else if (!s.SkipValue()) {
+                  detail::SetError(error, s.err);
+                  return nullptr;
+                }
+                s.SkipWs();
+                if (s.p < s.end && *s.p == ',') {
+                  ++s.p;
+                  continue;
+                }
+                if (!s.Expect('}')) {
+                  detail::SetError(error, s.err);
+                  return nullptr;
+                }
+                break;
+              }
+            }
           } else {
             if (!s.SkipValue()) {
               detail::SetError(error, s.err);
