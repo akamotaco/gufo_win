@@ -1,6 +1,8 @@
 # fitq-common
 
-Header-only shared FITQ (Fewest-Instruction Trellis Quantization) core and AMD RDNA3 (`gfx11` / `gfx1151` wave32) ROCm/HIP MoE kernel library consumed by [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) and [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext).
+Header-only shared [FITQ (Fewest-Instruction Trellis Quantization)](https://github.com/Morrowmake/fitq) loader and AMD RDNA3 (`gfx11` / `gfx1151` wave32) ROCm/HIP MoE kernel library consumed by [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) and [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext).
+
+> **Attribution:** **FITQ** (format specification, trellis codes, GPU quantizer, and evaluation suite) is created and maintained by **Morrowmake** at [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq) — **not** by the author of this repository. This branch is an unofficial third-party consumer/port for running `.fitq` checkpoints inside [Gufo](https://github.com/gufo-org/gufo) on AMD `gfx1151`.
 
 ## Contents
 
