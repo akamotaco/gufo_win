@@ -14,19 +14,18 @@ so `main` here is an upstream release plus what upstream does not carry:
 
 | Layer | Source | What it brings |
 | --- | --- | --- |
-| Engine and Windows build | [gufo-org/gufo](https://github.com/gufo-org/gufo) `main` (v0.41.0+, incl. `#1802` `OpenEncoded` row reader) | Gufo itself, the `windows-release` preset and its Windows platform code; optional `GUFO_API_KEYS` HTTP auth |
-| Gemma 4 engine | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) 0.2.2 + `ExternalDense` hook: branch [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Gemma 4 26B-A4B / 31B with MTP, vision, tool calls, and native GPU FITQ dense hook |
-| Gemma 4 FITQ engine | Standalone extension: branch [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext) of this repository, built alongside `gemma4-ext` | Native GPU **FITQ** support for Gemma 4 26B-A4B (MoE) and 31B / MeroMero-v2-31B (Dense) on `gfx1151` wave32, plus optional `G4AB`/`G4LR` abliteration |
-| Qwen3.8-Flash-Next FITQ engine | Standalone extension: branch [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Native GPU **FITQ** support for Qwen3.8-Flash-Next (routed MoE `v_wmma`/`v_dot4`, 128-shard streamed PLE n-gram table, DFlash2 drafting, optional `QFNV`/`QFNL` load-time baking) |
+| Engine and Windows build | [gufo-org/gufo](https://github.com/gufo-org/gufo) `main` (v0.42.0+, incl. `#1802` `OpenEncoded` row reader) | Gufo itself, the `windows-release` preset and its Windows platform code; optional `GUFO_API_KEYS` HTTP auth |
+| Gemma 4 engine | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) 0.3.0 + `ExternalDense` hook: branch [`gemma4-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Gemma 4 26B-A4B / 31B with MTP, vision, tool calls, and native GPU FITQ dense hook |
+| Gemma 4 FITQ engine | Unofficial Gufo port of [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq): branch [`gemma4-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/gemma4-fitq-ext) of this repository, built alongside `gemma4-ext` | Native GPU **FITQ** loader/kernels for Gemma 4 26B-A4B (MoE) and 31B / MeroMero-v2-31B (Dense) on `gfx1151` wave32, plus optional `G4AB`/`G4LR` abliteration |
+| Qwen3.8-Flash-Next FITQ engine | Unofficial Gufo port of [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq): branch [`qwen38-fitq-ext`](https://github.com/akamotaco/gufo_win/tree/qwen38-fitq-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | Native GPU **FITQ** loader/kernels for Qwen3.8-Flash-Next (routed MoE `v_wmma`/`v_dot4`, 128-shard streamed PLE n-gram table, DFlash2 drafting, optional `QFNV`/`QFNL` load-time baking) |
 | DeepSeek V4.1 Flash engine | [franzmoca/ds41-gufo-extension](https://github.com/franzmoca/ds41-gufo-extension) 0.5.1 with a Windows port: branch [`ds41-ext`](https://github.com/akamotaco/gufo_win/tree/ds41-ext) of this repository, built with `-DGUFO_EXTENSION_DIRS` | DeepSeek V4.1 Flash 1017 with DSpark drafting, vision and tool calls; routed experts streamed from the SSD (see [DeepSeek V4.1 Flash on Windows](#deepseek-v41-flash-on-windows)) |
 | Fork-only fixes | this repository | See below |
 
+> **Attribution / Disclaimer:** This is a personal hobbyist fork that benefits from upstream open-source work. **Gufo** is created and maintained by [`gufo-org/gufo`](https://github.com/gufo-org/gufo), the **Gemma 4 / DeepSeek extensions** by [`franzmoca`](https://github.com/franzmoca), and **FITQ (Fewest-Instruction Trellis Quantization)** — the format specification, GPU quantizer, and evaluation suite — is created and owned entirely by **Morrowmake** ([`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)). FITQ is **not** my creation; the `*-fitq-ext` / `fitq-common` branches here are strictly unofficial third-party `gfx1151` Gufo runtime ports built to consume `.fitq` checkpoints produced with `Morrowmake/fitq`.
+
 Fork-only changes:
 
-- **Gemma 4 on Windows.** Cache backing segments are 1 GiB on Windows: with
-  128 MiB segments, Gemma 4 captures past ~24K tokens failed their device-to-host
-  copies (`hipErrorInvalidValue`, unchecked, so a later kernel launch reported
-  "invalid argument" and the request failed).
+- **Cross-segment cache coalescing fix (upstream PR [#2000](https://github.com/gufo-org/gufo/pull/2000)).** `CommittedBackingPool` now isolates `ComponentCaptureBuffer::allocation` and `Payload::Owner()` per registered segment instead of sharing the pool/state identity across adjacent `VirtualAlloc` + `hipHostRegister` segments, eliminating `hipErrorInvalidValue` cache copy failures past ~24K tokens on Windows even with stock 128 MiB segments (59K / 113K multi-segment capture and restore verified with 0 errors).
 - **Gemma 4 extension on Windows** (branch `gemma4-ext`: franzmoca's extension `main`
   plus these changes, MIT like the original):
   - `extension.json` lists `windows` among its platforms; without it the build skips
