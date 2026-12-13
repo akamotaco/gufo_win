@@ -1,6 +1,8 @@
 # qwen38-fitq-ext
 
-Standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding native **FITQ (Fewest-Instruction Trellis Quantization)** support for **Qwen3.8-Flash-Next** (`qwen4_exp`) on AMD RDNA3 (`gfx1151` / Strix Halo) wave32 ROCm.
+Unofficial standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding native **[FITQ (Fewest-Instruction Trellis Quantization)](https://github.com/Morrowmake/fitq)** runtime support for **Qwen3.8-Flash-Next** (`qwen4_exp`) on AMD RDNA3 (`gfx1151` / Strix Halo) wave32 ROCm.
+
+> **Attribution:** **FITQ** (the format specification, trellis encoding, GPU quantizer, and evaluation suite) is created and maintained entirely by **Morrowmake** at [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq), and the underlying inference engine is [`gufo-org/gufo`](https://github.com/gufo-org/gufo). FITQ is **not** my creation; this repository only provides an unofficial `gfx1151` Gufo runtime bridge to run `.fitq` checkpoints produced with `Morrowmake/fitq`.
 
 ## What is FITQ?
 
