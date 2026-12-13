@@ -1037,24 +1037,31 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   // encode: a DFlash2 disk cache is keyed by the drafter artifact too.
   if (!options.disk_cache.directory.empty() && use_dflash &&
       ids.draft.empty()) {
-    std::string open_error;
-    const auto reader = core::GgufReader::OpenFile(
-        options.speculative.draft_model_path, &open_error);
-    if (!reader) {
-      if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + open_error;
-      return nullptr;
+    const std::string ext_fp = model->Dflash2Fingerprint();
+    if (!ext_fp.empty()) {
+      ids.draft = ext_fp;
+      const std::string ext_scheme = model->Dflash2Scheme();
+      ids.draft_scheme = ext_scheme.empty() ? "fitq-sha256-v1" : ext_scheme;
+    } else {
+      std::string open_error;
+      const auto reader = core::GgufReader::OpenFile(
+          options.speculative.draft_model_path, &open_error);
+      if (!reader) {
+        if (error)
+          *error =
+              name + " DFlash2 disk cache fingerprinting failed: " + open_error;
+        return nullptr;
+      }
+      try {
+        ids.draft = core::GgufIdentityHex(*reader);
+      } catch (const std::exception& e) {
+        if (error)
+          *error =
+              name + " DFlash2 disk cache fingerprinting failed: " + e.what();
+        return nullptr;
+      }
+      ids.draft_scheme = ext::kGgufIdentityScheme;
     }
-    try {
-      ids.draft = core::GgufIdentityHex(*reader);
-    } catch (const std::exception& e) {
-      if (error)
-        *error =
-            name + " DFlash2 disk cache fingerprinting failed: " + e.what();
-      return nullptr;
-    }
-    ids.draft_scheme = ext::kGgufIdentityScheme;
   }
   auto runner = std::make_shared<Qwen4expTextRunner>(
       std::move(model), max_context, use_mtp,

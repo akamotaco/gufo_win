@@ -168,10 +168,61 @@ public:
   Dflash2& operator=(const Dflash2&) = delete;
 
   /// Opens and uploads the drafter; `target` must outlive it. `path`: a
-  /// DFlash2 GGUF (Q4_K and Q6_K matrices).
+  /// DFlash2 GGUF (Q4_K and Q6_K matrices) or an external format (e.g., native
+  /// FITQ `.fitq` / folder) handled by a registered `ExternalLoader`.
   [[nodiscard]] static std::unique_ptr<Dflash2> Open(const std::string& path,
                                                      const Target& target,
                                                      std::string* error);
+
+  /// Pluggable external weight/GEMV backend (e.g., native FITQ drafters from
+  /// `qwen38-fitq-ext`), keeping core `gufo` free of external format deps.
+  struct ExternalMat {
+    void* handle = nullptr;
+  };
+  struct ExternalModel {
+    int embd = 0, heads = 0, kv_heads = 0, ff = 0;
+    int layers = 0, block = 0, conv_kernel = 0, conv_group = 0;
+    int rank = 0, top_k = 0, window = 0, mask = -1;
+    float theta = 1e4f, eps = 1e-6f, softcap = 0.f;
+    bool causal = false;
+    Feature feature = Feature::kStreamMean;
+    std::vector<std::int64_t> target_layers;
+    std::string fingerprint_hex;
+    std::string scheme;
+    std::size_t weight_bytes = 0;
+    const float* enc_norm = nullptr;
+    const float* out_norm = nullptr;
+    struct Layer {
+      const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr,
+                  *k_norm = nullptr, *aconv_base = nullptr,
+                  *fconv_base = nullptr;
+      ExternalMat wq, wk, wv, wo, wg, wu, wd, aconv, fconv;
+    };
+    std::array<Layer, kLayers> layer{};
+    ExternalMat fc, sel_hidden;
+    const void* pcb = nullptr;
+    const void* scb = nullptr;
+    int codebook_type = 0;  // 12=Q4_K, 14=Q6_K, 30=BF16
+    void* ctx = nullptr;
+    void (*destroy)(void* ctx) = nullptr;
+    void (*gemv)(void* ctx, hipStream_t s, int n, const ExternalMat* w,
+                 const int* m, int k, const _Float16* x, float* const* y,
+                 int rows) = nullptr;
+  };
+  /// Returns true if `path` was recognized by this loader (filling `out` on
+  /// success, or leaving `out->ctx == nullptr` and setting `*error` on failure).
+  using ExternalLoader = bool (*)(const std::string& path, ExternalModel* out,
+                                  std::string* error);
+  static void RegisterExternalLoader(ExternalLoader loader);
+
+  /// Optional 64-hex SHA-256 artifact fingerprint reported by an external
+  /// backend (empty for GGUF drafters, whose callers hash the GGUF file).
+  [[nodiscard]] const std::string& ArtifactFingerprint() const noexcept {
+    return artifact_fingerprint_;
+  }
+  [[nodiscard]] const std::string& ArtifactScheme() const noexcept {
+    return artifact_scheme_;
+  }
 
   /// The target layers the features are taken at (Executor option): the
   /// GGUF's dflash.target_layers, llama.cpp's convention (the layers whose
@@ -236,6 +287,8 @@ private:
   std::size_t width_ = 0;
   Feature feature_ = Feature::kStreamMean;
   std::array<std::uint32_t, 5> target_layers_{};
+  std::string artifact_fingerprint_;
+  std::string artifact_scheme_;
   /// The K/V rows of encoded context rows `c16` (F16 [n][Width()]) at
   /// positions [pos0, pos0 + n), and the rows themselves into the ring.
   void StoreContext(hipStream_t s, State& st, const _Float16* c16,

@@ -46,17 +46,36 @@ std::size_t AttnWs(const d2::Shape& sh) {
 static_assert(d2::kTableRows == static_cast<int>(Dflash2::kTableRows));
 static_assert(d2::kFeatures == 5);
 
-/// A K-quant weight matrix of the Q4_K_M recipe (Q4_K or Q6_K).
+/// A K-quant weight matrix of the Q4_K_M recipe (Q4_K or Q6_K), or an opaque
+/// external-backend weight handle (`type == -1`).
 struct Mat {
   const void* w = nullptr;
-  int type = 0;  // ggml type
+  int type = 0;  // ggml type, or -1 for external backend
 };
 
+std::vector<Dflash2::ExternalLoader>& ExternalLoaders() {
+  static std::vector<Dflash2::ExternalLoader> loaders;
+  return loaders;
+}
+
 }  // namespace
+
+void Dflash2::RegisterExternalLoader(ExternalLoader loader) {
+  if (loader == nullptr)
+    return;
+  auto& list = ExternalLoaders();
+  if (std::find(list.begin(), list.end(), loader) == list.end())
+    list.push_back(loader);
+}
 
 struct Dflash2::Impl {
   std::unique_ptr<GgufReader> reader;
   std::unique_ptr<::gufo::hip::WeightUpload> upload;
+  void* ext_ctx = nullptr;
+  void (*ext_destroy)(void*) = nullptr;
+  void (*ext_gemv)(void*, hipStream_t, int, const Dflash2::ExternalMat*,
+                   const int*, int, const _Float16*, float* const*,
+                   int) = nullptr;
   Target target{};
   d2::Shape sh{};  // the drafter's widths (a d2::kShapes entry)
   std::vector<void*> allocs;
@@ -140,6 +159,8 @@ struct Dflash2::Impl {
       std::string ignored;
       (void)upload->Finish(&ignored);
     }
+    if (ext_ctx && ext_destroy)
+      ext_destroy(ext_ctx);
     for (void* p : allocs)
       (void)hipFree(p);
     if (h_in)
@@ -154,6 +175,13 @@ struct Dflash2::Impl {
   void Gemv(hipStream_t s, int n, const Mat* w, const int* m, int kdim,
             const _Float16* x16, float* const* y, int rows, bool ready = false,
             bool row_invariant = false) {
+    if (ext_ctx != nullptr) {
+      Dflash2::ExternalMat mats[d2::kMaxGemvMats] = {};
+      for (int i = 0; i < n; ++i)
+        mats[i].handle = const_cast<void*>(w[i].w);
+      ext_gemv(ext_ctx, s, n, mats, m, kdim, x16, y, rows);
+      return;
+    }
     bool quantized = ready;
     for (const int type : {12, 14}) {
       const void* p[d2::kMaxGemvMats] = {};
@@ -198,7 +226,45 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
       Feature feature = Feature::kStreamMean;
       int mask = -1;
     } spec;
-    {
+    ExternalModel ext{};
+    bool ext_matched = false;
+    for (ExternalLoader loader : ExternalLoaders()) {
+      std::string ext_err;
+      if (loader(path, &ext, &ext_err)) {
+        if (ext.ctx == nullptr || ext.gemv == nullptr)
+          throw std::runtime_error(
+              ext_err.empty() ? "external DFlash2 loader failed" : ext_err);
+        D.ext_ctx = ext.ctx;
+        D.ext_destroy = ext.destroy;
+        D.ext_gemv = ext.gemv;
+        ext_matched = true;
+        break;
+      }
+    }
+    std::string ext_fp;
+    std::string ext_scheme;
+    if (ext_matched) {
+      D.sh = {.embd = ext.embd,
+              .heads = ext.heads,
+              .kv_heads = ext.kv_heads,
+              .ff = ext.ff};
+      spec.layers = ext.layers;
+      spec.block = ext.block;
+      spec.conv_kernel = ext.conv_kernel;
+      spec.conv_group = ext.conv_group;
+      spec.rank = ext.rank;
+      spec.top_k = ext.top_k;
+      spec.window = ext.window;
+      spec.target_layers = std::move(ext.target_layers);
+      spec.feature = ext.feature;
+      spec.mask = ext.mask;
+      D.theta = ext.theta;
+      D.eps = ext.eps;
+      D.softcap = ext.softcap;
+      D.causal = ext.causal;
+      ext_fp = std::move(ext.fingerprint_hex);
+      ext_scheme = std::move(ext.scheme);
+    } else {
       std::string err;
       D.reader = GgufReader::OpenFile(path, &err);
       if (!D.reader)
@@ -280,68 +346,98 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.target = target;
     D.head_rows = target.vocab;
     std::size_t total = 0;
-    auto copy = [&](const void* src, std::size_t bytes, void* dst) {
-      std::string e;
-      if (!D.upload)
-        D.upload =
-            ::gufo::hip::WeightUpload::Create(D.reader->GetMappedRegions(), &e);
-      if (!D.upload || !D.upload->CopyMapped(src, bytes, dst, &e))
-        throw std::runtime_error("weight upload: " + e);
-    };
-    auto upload = [&](const GgufTensorInfo& t) -> const void* {
-      void* p = D.Alloc<char>(t.size_bytes);
-      copy(t.data, t.size_bytes, p);
-      total += t.size_bytes;
-      return p;
-    };
-    auto f32 = [&](std::string_view n, std::uint64_t e) -> const float* {
-      const GgufTensorInfo* t = D.reader->FindTensor(n);
-      if (t == nullptr || t->type != GgmlType::kF32 || t->ElementCount() != e)
-        throw std::runtime_error("unexpected tensor " + std::string(n));
-      return static_cast<const float*>(upload(*t));
-    };
-    auto mat = [&](std::string_view n, std::uint64_t rows, std::uint64_t cols) {
-      const GgufTensorInfo* t = D.reader->FindTensor(n);
-      if (t == nullptr)
-        throw std::runtime_error("missing tensor " + std::string(n));
-      if ((t->type != GgmlType::kQ4_K && t->type != GgmlType::kQ6_K) ||
-          t->ElementCount() != rows * cols)
-        throw std::runtime_error("unexpected tensor " + std::string(n) +
-                                 " (the Q4_K_M recipe: Q4_K or Q6_K)");
-      return Mat{upload(*t), static_cast<int>(t->type)};
-    };
-    const std::uint64_t V = static_cast<std::uint64_t>(target.vocab);
-    D.fc = mat("fc.weight", E, sh.feat());
-    D.enc_norm = f32("enc.output_norm.weight", E);
-    D.out_norm = f32("output_norm.weight", E);
-    D.sel_hidden = mat("selector_hidden.weight", d2::kRank, E);
-    D.pcb = mat("selector_predecessor.weight", V, d2::kRank);
-    D.scb = mat("selector_successor.weight", V, d2::kRank);
-    for (int l = 0; l < kLayers; ++l) {
-      const std::string b = "blk." + std::to_string(l) + ".";
-      auto& Y = D.layer[l];
-      Y.attn_norm = f32(b + "attn_norm.weight", E);
-      Y.ffn_norm = f32(b + "ffn_norm.weight", E);
-      Y.q_norm = f32(b + "attn_q_norm.weight", d2::kHead);
-      Y.k_norm = f32(b + "attn_k_norm.weight", d2::kHead);
-      Y.wq = mat(b + "attn_q.weight", sh.q(), E);
-      Y.wk = mat(b + "attn_k.weight", sh.kv(), E);
-      Y.wv = mat(b + "attn_v.weight", sh.kv(), E);
-      Y.wo = mat(b + "attn_output.weight", E, sh.q());
-      Y.wg = mat(b + "ffn_gate.weight", sh.ff, E);
-      Y.wu = mat(b + "ffn_up.weight", sh.ff, E);
-      Y.wd = mat(b + "ffn_down.weight", E, sh.ff);
-      Y.aconv_base = f32(b + "attn_conv_base", 4ull * E);
-      Y.fconv_base = f32(b + "ffn_conv_base", 4ull * E);
-      Y.aconv = mat(b + "attn_conv_proj.weight", sh.conv_coef(), E);
-      Y.fconv = mat(b + "ffn_conv_proj.weight", sh.conv_coef(), E);
-    }
-    if (D.upload) {
-      std::string e;
-      const bool ok = D.upload->Finish(&e);
-      D.upload.reset();
-      if (!ok)
-        throw std::runtime_error("weight upload: " + e);
+    if (ext_matched) {
+      total = ext.weight_bytes;
+      D.fc = Mat{ext.fc.handle, -1};
+      D.enc_norm = ext.enc_norm;
+      D.out_norm = ext.out_norm;
+      D.sel_hidden = Mat{ext.sel_hidden.handle, -1};
+      D.pcb = Mat{ext.pcb, ext.codebook_type};
+      D.scb = Mat{ext.scb, ext.codebook_type};
+      for (int l = 0; l < kLayers; ++l) {
+        const auto& src = ext.layer[l];
+        auto& Y = D.layer[l];
+        Y.attn_norm = src.attn_norm;
+        Y.ffn_norm = src.ffn_norm;
+        Y.q_norm = src.q_norm;
+        Y.k_norm = src.k_norm;
+        Y.wq = Mat{src.wq.handle, -1};
+        Y.wk = Mat{src.wk.handle, -1};
+        Y.wv = Mat{src.wv.handle, -1};
+        Y.wo = Mat{src.wo.handle, -1};
+        Y.wg = Mat{src.wg.handle, -1};
+        Y.wu = Mat{src.wu.handle, -1};
+        Y.wd = Mat{src.wd.handle, -1};
+        Y.aconv_base = src.aconv_base;
+        Y.fconv_base = src.fconv_base;
+        Y.aconv = Mat{src.aconv.handle, -1};
+        Y.fconv = Mat{src.fconv.handle, -1};
+      }
+    } else {
+      auto copy = [&](const void* src, std::size_t bytes, void* dst) {
+        std::string e;
+        if (!D.upload)
+          D.upload =
+              ::gufo::hip::WeightUpload::Create(D.reader->GetMappedRegions(), &e);
+        if (!D.upload || !D.upload->CopyMapped(src, bytes, dst, &e))
+          throw std::runtime_error("weight upload: " + e);
+      };
+      auto upload = [&](const GgufTensorInfo& t) -> const void* {
+        void* p = D.Alloc<char>(t.size_bytes);
+        copy(t.data, t.size_bytes, p);
+        total += t.size_bytes;
+        return p;
+      };
+      auto f32 = [&](std::string_view n, std::uint64_t e) -> const float* {
+        const GgufTensorInfo* t = D.reader->FindTensor(n);
+        if (t == nullptr || t->type != GgmlType::kF32 || t->ElementCount() != e)
+          throw std::runtime_error("unexpected tensor " + std::string(n));
+        return static_cast<const float*>(upload(*t));
+      };
+      auto mat = [&](std::string_view n, std::uint64_t rows,
+                     std::uint64_t cols) {
+        const GgufTensorInfo* t = D.reader->FindTensor(n);
+        if (t == nullptr)
+          throw std::runtime_error("missing tensor " + std::string(n));
+        if ((t->type != GgmlType::kQ4_K && t->type != GgmlType::kQ6_K) ||
+            t->ElementCount() != rows * cols)
+          throw std::runtime_error("unexpected tensor " + std::string(n) +
+                                   " (the Q4_K_M recipe: Q4_K or Q6_K)");
+        return Mat{upload(*t), static_cast<int>(t->type)};
+      };
+      const std::uint64_t V = static_cast<std::uint64_t>(target.vocab);
+      D.fc = mat("fc.weight", E, sh.feat());
+      D.enc_norm = f32("enc.output_norm.weight", E);
+      D.out_norm = f32("output_norm.weight", E);
+      D.sel_hidden = mat("selector_hidden.weight", d2::kRank, E);
+      D.pcb = mat("selector_predecessor.weight", V, d2::kRank);
+      D.scb = mat("selector_successor.weight", V, d2::kRank);
+      for (int l = 0; l < kLayers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        auto& Y = D.layer[l];
+        Y.attn_norm = f32(b + "attn_norm.weight", E);
+        Y.ffn_norm = f32(b + "ffn_norm.weight", E);
+        Y.q_norm = f32(b + "attn_q_norm.weight", d2::kHead);
+        Y.k_norm = f32(b + "attn_k_norm.weight", d2::kHead);
+        Y.wq = mat(b + "attn_q.weight", sh.q(), E);
+        Y.wk = mat(b + "attn_k.weight", sh.kv(), E);
+        Y.wv = mat(b + "attn_v.weight", sh.kv(), E);
+        Y.wo = mat(b + "attn_output.weight", E, sh.q());
+        Y.wg = mat(b + "ffn_gate.weight", sh.ff, E);
+        Y.wu = mat(b + "ffn_up.weight", sh.ff, E);
+        Y.wd = mat(b + "ffn_down.weight", E, sh.ff);
+        Y.aconv_base = f32(b + "attn_conv_base", 4ull * E);
+        Y.fconv_base = f32(b + "ffn_conv_base", 4ull * E);
+        Y.aconv = mat(b + "attn_conv_proj.weight", sh.conv_coef(), E);
+        Y.fconv = mat(b + "ffn_conv_proj.weight", sh.conv_coef(), E);
+      }
+      if (D.upload) {
+        std::string e;
+        const bool ok = D.upload->Finish(&e);
+        D.upload.reset();
+        if (!ok)
+          throw std::runtime_error("weight upload: " + e);
+      }
     }
     constexpr std::size_t R = static_cast<std::size_t>(S) * B;
     D.x = D.Alloc<float>(R * E);
@@ -402,13 +498,17 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
           "mask");
     d2::EmbedRow(nullptr, sh, target.token_embd, D.d_anchor, D.mask);
     Check(hipDeviceSynchronize(), "mask");
-    for (const auto& region : D.reader->GetMappedRegions())
-      ::gufo::platform::ReleaseMappedPages(region.data, region.size);
+    if (D.reader) {
+      for (const auto& region : D.reader->GetMappedRegions())
+        ::gufo::platform::ReleaseMappedPages(region.data, region.size);
+    }
     std::unique_ptr<Dflash2> out(new Dflash2(std::move(ip)));
     out->weight_bytes_ = total;
     out->width_ = static_cast<std::size_t>(E);
     out->feature_ = feature;
     out->target_layers_ = layers;
+    out->artifact_fingerprint_ = std::move(ext_fp);
+    out->artifact_scheme_ = std::move(ext_scheme);
     return out;
   } catch (const std::exception& e) {
     if (error)
@@ -586,9 +686,11 @@ void Dflash2::Inject(hipStream_t s, State& st, const _Float16* feats,
     D.Gemv(s, D.fc, E, sh.feat(),
            feats + static_cast<std::size_t>(done) * sh.feat(), D.c, m, false,
            true);
-    // the encoded rows, and their int8 copy for the K/V projections
-    d2::RmsNorm(s, sh, D.c, D.enc_norm, nullptr, D.c16, m, D.eps, D.Kq());
-    StoreContext(s, st, D.c16, pos0 + static_cast<std::size_t>(done), m, true);
+    // the encoded rows, and their int8 copy for the K/V projections (when K-quant)
+    d2::RmsNorm(s, sh, D.c, D.enc_norm, nullptr, D.c16, m, D.eps,
+                D.ext_ctx ? d2::KqOut{} : D.Kq());
+    StoreContext(s, st, D.c16, pos0 + static_cast<std::size_t>(done), m,
+                 D.ext_ctx == nullptr);
   }
   st.valid = pos0 + static_cast<std::size_t>(n);
 }
@@ -658,22 +760,26 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
     subset = subset && (req[g].n == 0 || req[g].subset);
 
   const auto run_body = [&]() {
-    // Every matrix is a K-quant: each producer writes the int8 copy its
-    // consumer reads, no F16 copies.
+    // K-quant path: each producer writes the int8 copy its consumer reads, no
+    // F16 copies. External backend (e.g., native FITQ): producers write F16
+    // directly into the existing F16 scratch buffers.
+    const bool kq = (D.ext_ctx == nullptr);
+    const d2::KqOut kq_out = kq ? D.Kq() : d2::KqOut{};
     d2::Embed(s, sh, D.target.token_embd, D.d_anchor, D.mask,
-              D.layer[0].attn_norm, D.x, D.h, nullptr, ns, D.eps, D.Kq());
+              D.layer[0].attn_norm, D.x, D.h, kq ? nullptr : D.h16, ns, D.eps,
+              kq_out);
     for (int l = 0; l < kLayers; ++l) {
       const auto& Y = D.layer[l];
       // attention, wrapped in the attention convolution
-      D.Gemv(s, Y.aconv, sh.conv_coef(), E, D.h16, D.coef, rows, true,
+      D.Gemv(s, Y.aconv, sh.conv_coef(), E, D.h16, D.coef, rows, kq,
              invariant);
-      d2::DynConv(s, sh, D.h, D.coef, Y.aconv_base, 0, nullptr, nullptr, rows,
-                  D.Kq());
+      d2::DynConv(s, sh, D.h, D.coef, Y.aconv_base, 0, nullptr,
+                  kq ? nullptr : D.hc16, rows, kq_out);
       {
         const Mat w[3] = {Y.wq, Y.wk, Y.wv};
         const int m[3] = {sh.q(), sh.kv(), sh.kv()};
         float* y[3] = {D.q, D.k, D.v};
-        D.Gemv(s, 3, w, m, E, D.a16, y, rows, true, invariant);
+        D.Gemv(s, 3, w, m, E, kq ? D.a16 : D.hc16, y, rows, kq, invariant);
       }
       d2::QkNormRope(s, sh, D.q, D.k, Y.q_norm, Y.k_norm, D.d_pos, D.theta,
                      D.eps, ns);
@@ -693,8 +799,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
         aa.window = static_cast<int>(kWindow) - 1;
         aa.first = static_cast<int>(st.first);
         aa.ws = D.wsa + static_cast<std::size_t>(g) * AttnWs(sh);
-        aa.out16 = nullptr;
-        aa.kq = D.Kq();  // the wo input's int8 copy (session g's rows)
+        aa.out16 = kq ? nullptr : (D.o16 + row(g) * sh.q());
+        aa.kq = kq_out;  // the wo input's int8 copy (session g's rows)
         const int pos_i = static_cast<int>(req[g].pos);
         const int lo = std::max(aa.first, std::max(0, pos_i - aa.window));
         aa.nsplits = d2::AttnSplits(std::max(0, pos_i - lo) + B);
@@ -702,28 +808,28 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
         aa.causal = D.causal;
       }
       d2::Attn(s, sh, ab);
-      D.Gemv(s, Y.wo, E, sh.q(), D.o16, D.y, rows, true, invariant);
+      D.Gemv(s, Y.wo, E, sh.q(), D.o16, D.y, rows, kq, invariant);
       d2::ConvAddNorm(s, sh, D.y, D.coef, Y.aconv_base, D.x, Y.ffn_norm, D.h,
-                      nullptr, rows, D.eps, D.Kq());
+                      kq ? nullptr : D.h16, rows, D.eps, kq_out);
       // MLP, wrapped in the MLP convolution
-      D.Gemv(s, Y.fconv, sh.conv_coef(), E, D.h16, D.coef, rows, true,
+      D.Gemv(s, Y.fconv, sh.conv_coef(), E, D.h16, D.coef, rows, kq,
              invariant);
-      d2::DynConv(s, sh, D.h, D.coef, Y.fconv_base, 0, nullptr, nullptr, rows,
-                  D.Kq());
+      d2::DynConv(s, sh, D.h, D.coef, Y.fconv_base, 0, nullptr,
+                  kq ? nullptr : D.hc16, rows, kq_out);
       {
         const Mat w[2] = {Y.wg, Y.wu};
         const int m[2] = {sh.ff, sh.ff};
         float* y[2] = {D.g, D.u};
-        D.Gemv(s, 2, w, m, E, D.a16, y, rows, true, invariant);
+        D.Gemv(s, 2, w, m, E, kq ? D.a16 : D.hc16, y, rows, kq, invariant);
       }
-      d2::Swiglu(s, sh, D.g, D.u, nullptr, rows * sh.ff, D.Kq());
-      D.Gemv(s, Y.wd, E, sh.ff, D.a16, D.y, rows, true, invariant);
+      d2::Swiglu(s, sh, D.g, D.u, kq ? nullptr : D.a16, rows * sh.ff, kq_out);
+      D.Gemv(s, Y.wd, E, sh.ff, D.a16, D.y, rows, kq, invariant);
       // the last norm writes F16 rows for the head (compacted below)
       const bool last = l + 1 == kLayers;
       d2::ConvAddNorm(s, sh, D.y, D.coef, Y.fconv_base, D.x,
                       last ? D.out_norm : D.layer[l + 1].attn_norm, D.h,
-                      last ? D.h16 : nullptr, rows, D.eps,
-                      last ? d2::KqOut{} : D.Kq());
+                      (last || !kq) ? D.h16 : nullptr, rows, D.eps,
+                      last ? d2::KqOut{} : kq_out);
     }
     const _Float16* hh = D.h16 + E;  // one session: rows 1..n of its block
     if (ns > 1) {

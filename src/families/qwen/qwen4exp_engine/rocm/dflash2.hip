@@ -1721,6 +1721,12 @@ __global__ void __launch_bounds__(256)
     k_dequant256(int type, const uint8_t* __restrict__ w,
                  const int* __restrict__ ids, float* out) {
   const int i = blockIdx.x, t = threadIdx.x;
+  if (type == 30) {  // BF16: 256 uint16_t values per row
+    const uint16_t raw =
+        reinterpret_cast<const uint16_t*>(w)[(size_t)ids[i] * 256 + t];
+    out[(size_t)i * 256 + t] = __uint_as_float(static_cast<uint32_t>(raw) << 16);
+    return;
+  }
   float y;
   if (type == 12) {  // Q4_K: d, dmin, scales[12], qs[128]
     const uint8_t* b = w + (size_t)ids[i] * 144;
@@ -1769,7 +1775,7 @@ __global__ void __launch_bounds__(256)
 }
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out) {
-  if (type != 12 && type != 14)
+  if (type != 12 && type != 14 && type != 30)
     throw std::runtime_error("dflash2: codebook type");
   if (n <= 0)
     return;

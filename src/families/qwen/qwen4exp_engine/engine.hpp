@@ -162,6 +162,12 @@ public:
   }
   [[nodiscard]] bool HasMtp() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept { return dflash_ != nullptr; }
+  [[nodiscard]] std::string Dflash2Fingerprint() const {
+    return dflash_ ? dflash_->ArtifactFingerprint() : std::string{};
+  }
+  [[nodiscard]] std::string Dflash2Scheme() const {
+    return dflash_ ? dflash_->ArtifactScheme() : std::string{};
+  }
   /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
