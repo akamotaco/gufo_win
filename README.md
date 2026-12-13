@@ -1,6 +1,8 @@
 # gemma4-fitq-ext
 
-Standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding native **FITQ (Fewest-Instruction Trellis Quantization)** support for **Gemma 4 26B-A4B (MoE)** and **Gemma 4 31B (Dense)** on AMD RDNA3 (`gfx1151` / Strix Halo) wave32 ROCm.
+Unofficial standalone [Gufo](https://github.com/gufo-org/gufo) model extension adding native **[FITQ (Fewest-Instruction Trellis Quantization)](https://github.com/Morrowmake/fitq)** runtime support for **Gemma 4 26B-A4B (MoE)** and **Gemma 4 31B (Dense)** on AMD RDNA3 (`gfx1151` / Strix Halo) wave32 ROCm.
+
+> **Attribution:** **FITQ** (the format specification, trellis encoding, GPU quantizer, and evaluation suite) is created and maintained entirely by **Morrowmake** at [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq), and the upstream Gemma 4 Gufo engine is by [`franzmoca/gemma4-gufo-extension`](https://github.com/franzmoca/gemma4-gufo-extension) on top of [`gufo-org/gufo`](https://github.com/gufo-org/gufo). FITQ is **not** my creation; this repository only provides an unofficial `gfx1151` Gufo runtime bridge for `.fitq` checkpoints quantized with `Morrowmake/fitq`.
 
 ## Overview
 
