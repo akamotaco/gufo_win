@@ -34,6 +34,7 @@ endif()
 gufo_extension_target(
   NAME gufo_qwen38_flash_next_fitq_hip
   SOURCES
+    flash_next/dflash2_fitq.cpp
     flash_next/provider.cpp
     flash_next/stages.cpp
     flash_next/weight_source.cpp
@@ -48,6 +49,7 @@ gufo_extension_target(
 if(TARGET gufo_qwen38_flash_next_fitq_hip)
   gufo_extension_hip_sources(gufo_qwen38_flash_next_fitq_hip
     SOURCES
+      fitq/rocm/dflash2_fitq_ops.hip.cpp
       fitq/rocm/fitq.hip.cpp
   )
   target_compile_definitions(gufo_qwen38_flash_next_fitq_hip PRIVATE

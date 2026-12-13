@@ -12,7 +12,7 @@ Unofficial standalone [Gufo](https://github.com/gufo-org/gufo) model extension a
 
 - **Platform**: Windows 11 (native Windows build), AMD Ryzen AI Max+ 395 / Strix Halo (`gfx1151`, 96 GiB dedicated VRAM / 128 GiB unified memory), TheRock ROCm `10.1.0`, CMake + Ninja + MSVC 2022 + `clang-cl`
 - **Target checkpoint**: [`Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen3.8-Flash-Next-FITQ-3.90bpw-Morrowmake) (rev `0cca81faa3c94599bcce7932b235909f8523fdad`) — single ~106 GiB `.fitq` container (`52.8 GiB` native FITQ `t3`–`t6` routed experts on GPU + `48.3 GiB` 128-shard `int8row` PLE n-gram table streamed from SSD)
-- **DFlash2 speculative drafter**: [`Morrowmake/Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake) converted to `Q4_K_M` GGUF (`334.9 MiB`) via [`tools/convert_dflash2_fitq.py`](tools/convert_dflash2_fitq.py) (also compatible with standard `Qwen3.8-Flash-Next` DFlash2 GGUFs such as `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`)
+- **DFlash2 speculative drafter**: [`Morrowmake/Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake`](https://huggingface.co/Morrowmake/Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake) loaded **natively from `.fitq`** (`583.4 MiB`, ~357 MB active `t6` linear weights + 254 MB exact `BF16` selector codebooks — zero GGUF conversion required; also compatible with standard `Qwen3.8-Flash-Next` DFlash2 GGUFs such as `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`)
 - **Vision projector (optional)**: `mmproj-BF16.gguf` from `unsloth/Qwen3.8-Flash-Next-GGUF`
 - **Core Gufo requirement**: Requires `NgramTable::OpenEncoded` with optional `NgramRowReader` ([gufo-org/gufo#1802](https://github.com/gufo-org/gufo/pull/1802), merged at `7e26ff1c`) for streaming the 128-shard split-part `int8row` PLE n-gram table through Gufo's row cache.
 
@@ -31,6 +31,10 @@ Unofficial standalone [Gufo](https://github.com/gufo-org/gufo) model extension a
   - Coalesced 1-load-per-word half-wave `__shfl` tile loading across all 7 code types.
   - **Prefill (`BN = 64`, `BK = 16`)**: Host-bucketed `<Code, W>` specialized RDNA3 matrix-core **`v_wmma_i32_16x16x16_iu8_w32`** kernels (`gate_up` `83 VGPR`, 256-row `down` `71–76 VGPR`, `0 B` scratch spill), 1-tile software pipelining, FP16 `s.gate` intermediate buffer with zero-LDS register-only `rot_in = 128` quantization, vectorized `half4` epilogue stores, and early `SharedExpert` side-stream overlap.
   - **Decode & DFlash2 verify**: `v_dot4_i32_i8` (`__builtin_amdgcn_sudot4`) + DPP register `Wht128`, 4/2-way K-splits, single-block device-side HIP-graph-safe `FitqBuildDecodeGroupsDirect` (`m <= 8` expert grouping with `m = 1, 2` unrolled fast paths and compact LDS), single-pass 640-thread `K = 2560` `rot_in = 512` quantizer (`28 VGPR`), and full `Stages::Linear` / `Stages::LinearGroup` support for `MoeBatch`.
+  - **Native `.fitq` DFlash2 speculative drafter (`flash_next/dflash2_fitq.{hpp,cpp}`, `fitq/rocm/dflash2_fitq_ops.{hpp,hip.cpp}`)**:
+    - Plugs into Gufo's `Dflash2::RegisterExternalLoader` hook so core Gufo keeps zero `fitq-common` dependency while `--dflash-model <dir-or-.fitq>` loads `.fitq` drafters natively (with SHA-256 cache fingerprinting and full `Dflash2::Propose` HIP-graph capture).
+    - Batched RDNA3 Wave32 **`v_wmma_i32_16x16x16_iu8_w32`** `t6` GEMM with adaptive 4/8-wave K-split, overlapped weight + activation prefetch, and zero-extra-sync LDS-resident WHT512 (`K = 2560`, 4-wave; `K = 7680`, 30 KB LDS) / WHT4096 (`K = 4096`) A8 quantizers with coalesced `uint32_t` stores, plus exact `BF16` selector codebook row lookup (`GGML_TYPE_BF16`).
+    - On controlled 6-case real-world greedy decode (`code_py`, `ko_novel`, `math_proof`, `json_ts`, `ko_tech`, `long_8k`; `6/6` bit-identical SHA-256 parity), native `FITQ-6.00bpw` (`54.89 tok/s`, `61.93%` accept) outperforms both converted `Q4_K_M` GGUF (`54.12 tok/s`, `61.80%`) and pure `Q6_K` GGUF (`53.72 tok/s`, `61.55%`), with `max_rel = 0.000000` operator parity against the CPU A8 reference.
 
 ## Measured Performance (Windows 11, `gfx1151` Strix Halo)
 
@@ -50,7 +54,7 @@ Prefill breakdown (`GUFO_FITQ_PROFILE=1`, `pp2048`, 48 layers): non-MoE `709.2 m
 
 ## Quality Verification
 
-- **Operator parity (`tests/fitq_ops_test.cpp`)**: All 7 FITQ code types (`t2`–`t6`) verified on `gfx1151` against the CPU A8 reference (`fitq/reference.cpp`) for `[DECODE]`, `[GRP-8]`, `[PREFILL]`, `[PREF16]`, `[BKT-F16]`, and `[ROT2560]` (`max_rel = 0.000000` decode/`ROT2560`, `< 0.0081` F16 prefill).
+- **Operator parity (`tests/fitq_ops_test.cpp`)**: All 7 FITQ code types (`t2`–`t6`) verified on `gfx1151` against the CPU A8 reference (`fitq/reference.cpp`) for `[DECODE]`, `[GRP-8]`, `[PREFILL]`, `[PREF16]`, `[BKT-F16]`, `[ROT2560]`, and `[DFLASH]` (`QKV`/`GU`/`O_4096`/`DOWN_7680`/`FC_12800`) (`max_rel = 0.000000` decode/`ROT2560`/`DFLASH`, `< 0.0081` F16 prefill).
 - **AR vs DFlash2 greedy parity**: Bit-identical Korean multi-paragraph output across AR and `--speculative dflash2` at `temperature = 0`.
 - **Official `gufo eval --greedy` (75 pinned Antirez DS4 capability questions, `--think off`, `-c 32768`, FITQ 3.90bpw + DFlash2)**:
   - **Overall**: **`58 / 75` (`77.3%`)** — `0` execution errors, `0` length finishes, `228,671` completion tokens generated in 51.6 min (`75.45 tok/s` weighted decode throughput)
@@ -67,19 +71,13 @@ Requires [`fitq-common`](https://github.com/akamotaco/gufo_win/tree/fitq-common)
 cmake --preset windows-release -DGUFO_EXTENSION_DIRS="C:/path/to/qwen38-fitq-ext"
 cmake --build --preset windows-release -j 8
 
-# Optional: convert Morrowmake DFlash2-FITQ-6.00bpw to GGUF for --speculative dflash2
-python tools/convert_dflash2_fitq.py `
-  --input path\to\Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake.fitq `
-  --output path\to\Qwen3.8-Flash-Next-DFlash2-F16.gguf
-llama-quantize.exe path\to\Qwen3.8-Flash-Next-DFlash2-F16.gguf path\to\Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf Q4_K_M
-
 # Autoregressive prompt
 gufo.exe prompt -m path\to\Qwen3.8-Flash-Next-FITQ-3.90bpw -f prompt.txt
 
-# Serve with DFlash2 speculative decoding
-gufo.exe serve llm -m path\to\Qwen3.8-Flash-Next-FITQ-3.90bpw `
+# Serve with native .fitq DFlash2 speculative decoding (zero GGUF conversion)
+gufo.exe serve --model path\to\Qwen3.8-Flash-Next-FITQ-3.90bpw `
   --speculative dflash2 `
-  --dflash-model path\to\Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf `
+  --dflash-model path\to\Qwen3.8-Flash-Next-DFlash2-FITQ-6.00bpw-Morrowmake.fitq `
   --think off
 
 # Optional: load-time QFNV Householder abliteration (0 runtime / VRAM overhead)

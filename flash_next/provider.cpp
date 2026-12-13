@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "fitq/container.hpp"
+#include "flash_next/dflash2_fitq.hpp"
 #include "flash_next/stages.hpp"
 #include "flash_next/weight_source.hpp"
 
@@ -35,6 +36,8 @@ std::shared_ptr<gufo::ext::TextModelRunner> Create(
 }  // namespace
 
 void qwen38_flash_next_fitq_provider_register(gufo::ext::Registry& registry) {
+  gufo::models::qwen4exp::Dflash2::RegisterExternalLoader(
+      &fitq::LoadFitqDflash2);
   gufo::ext::ProviderInfo provider = generated::kProvider_flash_next_fitq;
   gufo::ext::TextProvider text;
   text.id = provider.id;

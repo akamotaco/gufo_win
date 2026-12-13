@@ -6,14 +6,17 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "fitq/format.hpp"
 #include "fitq/reference.hpp"
+#include "fitq/rocm/dflash2_fitq_ops.hpp"
 #include "fitq/rocm/fitq.hpp"
 
 namespace {
@@ -117,6 +120,18 @@ SyntheticStack MakeMixedStack(std::uint32_t E, std::uint32_t N, std::uint32_t K,
   st.sign_in.resize((shared_sign_in ? 1U : E) * SignWords(K));
   for (auto& w : st.sign_in) w = RngNext(rng);
   return st;
+}
+
+static bool EnvFlagEnabled(const char* name) {
+#if defined(_WIN32)
+  char* val = nullptr;
+  std::size_t len = 0;
+  const bool ok = (_dupenv_s(&val, &len, name) == 0) && (val != nullptr);
+  std::free(val);
+  return ok;
+#else
+  return std::getenv(name) != nullptr;
+#endif
 }
 
 }  // namespace
@@ -447,6 +462,109 @@ int main() {
     (void)hipFree(d_sm2);
   }
 
+  // 6. Test DFlash2 batched FITQ WMMA + WHT512/4096/large kernels (t6, rot_out=1)
+  double rel_df_max = 0.0;
+  {
+    struct Case {
+      const char* name;
+      int n;
+      std::uint32_t M[3];
+      std::uint32_t K;
+      std::uint32_t rot_in;
+      std::uint32_t rows;
+    };
+    const Case cases[] = {
+        {"QKV_2560_r8", 3, {128, 64, 64}, 2560, 512, 8},
+        {"GU_2560_r20", 2, {128, 128}, 2560, 512, 20},
+        {"O_4096_r8", 1, {128, 0, 0}, 4096, 4096, 8},
+        {"DOWN_7680_r8", 1, {64, 0, 0}, 7680, 512, 8},
+        {"FC_12800_r8", 1, {64, 0, 0}, 12800, 512, 8},
+    };
+    const FitqCodeInfo* ci6 = CodeInfo(FitqCode::kT6);
+    rocm::FitqDflashScratch dsc{};
+    dsc.act_i8_bytes = 3U * 64U * 12800U;
+    dsc.rot_f32_elems = 64U * 12800U;
+    (void)hipMalloc(&dsc.act_i8, dsc.act_i8_bytes);
+    (void)hipMalloc(&dsc.act_scale, 3U * 64U * sizeof(float));
+    (void)hipMalloc(&dsc.act_sum, 3U * 64U * sizeof(std::int32_t));
+    (void)hipMalloc(&dsc.rot_f32, dsc.rot_f32_elems * sizeof(float));
+
+    for (const auto& tc : cases) {
+      std::vector<__half> xh(tc.rows * tc.K);
+      std::vector<float> xf(tc.rows * tc.K);
+      for (std::size_t i = 0; i < xf.size(); ++i) {
+        xh[i] = __float2half(Uniform(rng, 1.5F));
+        xf[i] = __half2float(xh[i]);
+      }
+      __half* d_xh = DeviceUpload(xh);
+
+      std::vector<std::vector<std::uint32_t>> h_streams(tc.n), h_signs(tc.n);
+      std::vector<std::vector<std::uint16_t>> h_srow(tc.n);
+      std::vector<rocm::FitqDflashMatDesc> descs(tc.n);
+      const rocm::FitqDflashMatDesc* desc_ptrs[3] = {};
+      float* d_ys[3] = {};
+
+      for (int i = 0; i < tc.n; ++i) {
+        const std::uint32_t Mi = tc.M[i];
+        const std::size_t words =
+            static_cast<std::size_t>(Mi / 16U) * (tc.K / 16U) * ci6->W;
+        h_streams[i].resize(words);
+        for (auto& w : h_streams[i]) w = RngNext(rng);
+        h_srow[i].resize(Mi);
+        for (auto& sr : h_srow[i])
+          sr = FloatToHalf(0.02F * (1.0F + static_cast<float>(RngNext(rng) & 7U)));
+        h_signs[i].resize(SignWords(tc.K));
+        for (auto& w : h_signs[i]) w = RngNext(rng);
+
+        descs[i].streams = DeviceUpload(h_streams[i]);
+        descs[i].s_row = reinterpret_cast<const __half*>(DeviceUpload(h_srow[i]));
+        descs[i].sign_in = DeviceUpload(h_signs[i]);
+        descs[i].M = Mi;
+        descs[i].K = tc.K;
+        descs[i].rot_in = tc.rot_in;
+        descs[i].W = static_cast<std::uint16_t>(ci6->W);
+        descs[i].code = static_cast<std::uint8_t>(FitqCode::kT6);
+        descs[i].unit = 0.03F + 0.005F * static_cast<float>(i);
+        descs[i].c_shift = ci6->CentreS8();
+        desc_ptrs[i] = &descs[i];
+        (void)hipMalloc(&d_ys[i], static_cast<std::size_t>(tc.rows) * Mi * 4U);
+      }
+
+      if (!rocm::LaunchFitqDflashGemm(nullptr, tc.n, desc_ptrs, tc.K, d_xh,
+                                      d_ys, tc.rows, dsc) ||
+          hipDeviceSynchronize() != hipSuccess) {
+        std::fprintf(stderr, "FAIL dflash2 fitq launch (%s)\n", tc.name);
+        return 1;
+      }
+
+      for (int i = 0; i < tc.n; ++i) {
+        const std::uint32_t Mi = tc.M[i];
+        std::vector<float> got(tc.rows * Mi), ref(tc.rows * Mi);
+        (void)hipMemcpy(got.data(), d_ys[i], got.size() * 4U,
+                        hipMemcpyDeviceToHost);
+        for (std::uint32_t r = 0; r < tc.rows; ++r) {
+          ReferencePackedLinearA8(
+              *ci6, h_streams[i].data(), descs[i].unit, h_srow[i].data(),
+              h_signs[i].data(), tc.rot_in, nullptr, 1U, Mi, tc.K,
+              xf.data() + static_cast<std::size_t>(r) * tc.K,
+              ref.data() + static_cast<std::size_t>(r) * Mi);
+        }
+        const double err = max_rel(got, ref);
+        rel_df_max = std::max(rel_df_max, err);
+        std::printf("[DFLASH ] %-12s mat=%d max_rel=%.6f\n", tc.name, i, err);
+        (void)hipFree(const_cast<std::uint32_t*>(descs[i].streams));
+        (void)hipFree(const_cast<__half*>(descs[i].s_row));
+        (void)hipFree(const_cast<std::uint32_t*>(descs[i].sign_in));
+        (void)hipFree(d_ys[i]);
+      }
+      (void)hipFree(d_xh);
+    }
+    (void)hipFree(dsc.act_i8);
+    (void)hipFree(dsc.act_scale);
+    (void)hipFree(dsc.act_sum);
+    (void)hipFree(dsc.rot_f32);
+  }
+
   SyntheticStack::FreeDevice(d_gu);
   SyntheticStack::FreeDevice(d_dn);
   (void)hipFree(d_x);
@@ -469,10 +587,184 @@ int main() {
       rel_pre_g > 1e-2 || rel_pre_d > 1e-2 ||
       rel_pref16_g > 1e-2 || rel_pref16_d > 1e-2 ||
       rel_bkt_g > 1e-2 || rel_bkt_d > 1e-2 ||
-      rel_rot2560 > 1e-2) {
+      rel_rot2560 > 1e-2 || rel_df_max > 1e-3) {
     std::fprintf(stderr, "FAIL accuracy exceeded tolerance\n");
     return 1;
   }
   std::printf("ALL FITQ ROCM OPS TESTS PASSED\n");
+
+  if (EnvFlagEnabled("GUFO_FITQ_DFLASH_BENCH")) {
+    // Profile full 5-layer DFlash2 Propose (rows=8) + Inject (fc + 10xkv, rows=5)
+    // across distinct weights (~357 MB total, genuine LPDDR5X streaming).
+    struct OpSpec {
+      const char* name;
+      int n;
+      std::uint32_t M[10];
+      std::uint32_t K;
+      std::uint32_t rot;
+      std::uint32_t rows;
+      int layers;
+    };
+    const OpSpec specs[] = {
+        {"aconv", 1, {640}, 2560, 512, 8, 5},
+        {"qkv",   3, {4096, 1024, 1024}, 2560, 512, 8, 5},
+        {"wo",    1, {2560}, 4096, 4096, 8, 5},
+        {"fconv", 1, {640}, 2560, 512, 8, 5},
+        {"gu",    2, {7680, 7680}, 2560, 512, 8, 5},
+        {"wd",    1, {2560}, 7680, 512, 8, 5},
+        {"sel_h", 1, {256}, 2560, 512, 7, 1},
+        {"fc_r5", 1, {2560}, 12800, 512, 5, 1},
+        {"kv10", 10, {1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024}, 2560, 512, 5, 1},
+    };
+    const FitqCodeInfo* ci6 = CodeInfo(FitqCode::kT6);
+    std::vector<void*> pool;
+    auto alloc_z = [&](std::size_t bytes) -> void* {
+      void* p = nullptr;
+      (void)hipMalloc(&p, std::max<std::size_t>(16, bytes));
+      (void)hipMemset(p, 0x3C, std::max<std::size_t>(16, bytes));
+      pool.push_back(p);
+      return p;
+    };
+    rocm::FitqDflashScratch bsc{};
+    bsc.act_i8_bytes = 12U * 64U * 12800U;
+    bsc.rot_f32_elems = 64U * 12800U;
+    bsc.act_i8 = static_cast<std::int8_t*>(alloc_z(bsc.act_i8_bytes));
+    bsc.act_scale = static_cast<float*>(alloc_z(12U * 64U * 4U));
+    bsc.act_sum = static_cast<std::int32_t*>(alloc_z(12U * 64U * 4U));
+    bsc.rot_f32 = static_cast<float*>(alloc_z(bsc.rot_f32_elems * 4U));
+    __half* d_bx = static_cast<__half*>(alloc_z(8U * 12800U * 2U));
+    float* d_by[10] = {};
+    for (int i = 0; i < 10; ++i)
+      d_by[i] = static_cast<float*>(alloc_z(8U * 7680U * 4U));
+
+    struct BuiltOp {
+      const char* name;
+      int n;
+      std::uint32_t K, rows;
+      double bytes;
+      std::vector<std::vector<rocm::FitqDflashMatDesc>> layer_descs;
+    };
+    std::vector<BuiltOp> ops;
+    for (const auto& sp : specs) {
+      BuiltOp bo{sp.name, sp.n, sp.K, sp.rows, 0.0, {}};
+      bo.layer_descs.resize(static_cast<std::size_t>(sp.layers));
+      for (int l = 0; l < sp.layers; ++l) {
+        bo.layer_descs[l].resize(static_cast<std::size_t>(sp.n));
+        for (int i = 0; i < sp.n; ++i) {
+          const std::size_t wbytes =
+              static_cast<std::size_t>(sp.M[i] / 16U) * (sp.K / 16U) * ci6->W * 4U;
+          auto& md = bo.layer_descs[l][i];
+          md.streams = static_cast<const std::uint32_t*>(alloc_z(wbytes));
+          md.s_row = static_cast<const __half*>(alloc_z(sp.M[i] * 2U));
+          md.sign_in = static_cast<const std::uint32_t*>(alloc_z(SignWords(sp.K) * 4U));
+          md.M = sp.M[i];
+          md.K = sp.K;
+          md.rot_in = sp.rot;
+          md.W = static_cast<std::uint16_t>(ci6->W);
+          md.code = static_cast<std::uint8_t>(FitqCode::kT6);
+          md.unit = 0.025F;
+          md.c_shift = ci6->CentreS8();
+          bo.bytes += static_cast<double>(wbytes);
+        }
+      }
+      ops.push_back(std::move(bo));
+    }
+
+    hipEvent_t ev0, ev1;
+    (void)hipEventCreate(&ev0);
+    (void)hipEventCreate(&ev1);
+    constexpr int kWarm = 10;
+    constexpr int kIter = 40;
+    double propose_us = 0.0, propose_mb = 0.0;
+    std::printf("\n--- DFlash2 FITQ Microbench (5-layer real weights, rows=8) ---\n");
+    for (const auto& op : ops) {
+      auto run_one = [&]() {
+        for (const auto& ld : op.layer_descs) {
+          const rocm::FitqDflashMatDesc* ptrs[10] = {};
+          for (int i = 0; i < op.n; ++i) ptrs[i] = &ld[i];
+          (void)rocm::LaunchFitqDflashGemm(nullptr, op.n, ptrs, op.K, d_bx, d_by,
+                                           op.rows, bsc);
+        }
+      };
+      for (int w = 0; w < kWarm; ++w) run_one();
+      (void)hipDeviceSynchronize();
+      (void)hipEventRecord(ev0, nullptr);
+      for (int it = 0; it < kIter; ++it) run_one();
+      (void)hipEventRecord(ev1, nullptr);
+      (void)hipEventSynchronize(ev1);
+      float ms = 0.0F;
+      (void)hipEventElapsedTime(&ms, ev0, ev1);
+      const double us = (static_cast<double>(ms) * 1000.0) / kIter;
+      const double mb = op.bytes / 1e6;
+      const double gbs = (op.bytes / 1e9) / (us / 1e6);
+      std::printf("  %-6s (%dx, n=%2d, K=%5u, r=%u): %6.1f us  %6.2f MB  %5.1f GB/s\n",
+                  op.name, static_cast<int>(op.layer_descs.size()), op.n, op.K,
+                  op.rows, us, mb, gbs);
+      if (std::strcmp(op.name, "fc_r5") != 0 && std::strcmp(op.name, "kv10") != 0) {
+        propose_us += us;
+        propose_mb += mb;
+      }
+    }
+    std::printf("  TOTAL Propose GEMMs (sum): %.3f ms  (%.1f MB, eff %.1f GB/s)\n",
+                propose_us / 1000.0, propose_mb,
+                (propose_mb / 1e3) / (propose_us / 1e6));
+    // Also measure true interleaved 5-layer Propose captured in a HIP graph.
+    hipStream_t gstream = nullptr;
+    (void)hipStreamCreate(&gstream);
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    (void)hipStreamBeginCapture(gstream, hipStreamCaptureModeGlobal);
+    int cap_ok = 0;
+    for (int l = 0; l < 5; ++l) {
+      for (int oi = 0; oi < 6; ++oi) {
+        const auto& op = ops[oi];
+        const rocm::FitqDflashMatDesc* ptrs[10] = {};
+        for (int i = 0; i < op.n; ++i) ptrs[i] = &op.layer_descs[l][i];
+        cap_ok += rocm::LaunchFitqDflashGemm(gstream, op.n, ptrs, op.K, d_bx,
+                                             d_by, op.rows, bsc)
+                      ? 1
+                      : 0;
+      }
+    }
+    {
+      const auto& op = ops[6];
+      const rocm::FitqDflashMatDesc* ptrs[1] = {&op.layer_descs[0][0]};
+      cap_ok += rocm::LaunchFitqDflashGemm(gstream, 1, ptrs, op.K, d_bx, d_by,
+                                           op.rows, bsc)
+                    ? 1
+                    : 0;
+    }
+    const hipError_t e_end = hipStreamEndCapture(gstream, &graph);
+    std::size_t n_nodes = 0;
+    if (graph != nullptr) (void)hipGraphGetNodes(graph, nullptr, &n_nodes);
+    const hipError_t e_inst = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    if (e_end != hipSuccess || e_inst != hipSuccess || cap_ok != 31) {
+      std::fprintf(stderr, "FAIL HIP-graph capture: ok=%d end=%d inst=%d\n",
+                   cap_ok, static_cast<int>(e_end), static_cast<int>(e_inst));
+      return 1;
+    }
+    for (int w = 0; w < kWarm; ++w) (void)hipGraphLaunch(exec, gstream);
+    (void)hipStreamSynchronize(gstream);
+    const auto ht0 = std::chrono::steady_clock::now();
+    (void)hipEventRecord(ev0, gstream);
+    for (int it = 0; it < kIter; ++it) (void)hipGraphLaunch(exec, gstream);
+    (void)hipEventRecord(ev1, gstream);
+    (void)hipEventSynchronize(ev1);
+    const auto ht1 = std::chrono::steady_clock::now();
+    float gms = 0.0F;
+    (void)hipEventElapsedTime(&gms, ev0, ev1);
+    const double gus = (static_cast<double>(gms) * 1000.0) / kIter;
+    const double wall_us =
+        std::chrono::duration<double, std::micro>(ht1 - ht0).count() / kIter;
+    std::printf("  HIP-GRAPH 5-layer Propose: ev=%.3f ms  wall=%.3f ms  (%.1f MB, eff %.1f GB/s) [ok=%d/31 nodes=%zu]\n",
+                gus / 1000.0, wall_us / 1000.0, propose_mb,
+                (propose_mb / 1e3) / (wall_us / 1e6), cap_ok, n_nodes);
+    (void)hipGraphExecDestroy(exec);
+    (void)hipGraphDestroy(graph);
+    (void)hipStreamDestroy(gstream);
+    (void)hipEventDestroy(ev0);
+    (void)hipEventDestroy(ev1);
+    for (void* p : pool) (void)hipFree(p);
+  }
   return 0;
 }
